@@ -20,8 +20,14 @@
 #include <QFile>
 #include <QFontDatabase>
 #include <QKeyEvent>
+#include <QImage>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QSet>
+#include <QThread>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -51,11 +57,122 @@ constexpr size_t kMaxPdfHistory = 100;
 
 namespace PCManFM {
 
+#ifdef HAVE_POPPLER
+// State shared between the UI and the render threads; guarded by mutex.
+// (Standard primitives rather than QMutex so ThreadSanitizer can check them.)
+struct PdfRenderShared {
+    struct Request {
+        int generation;
+        int pageIndex;
+        double dpi;
+    };
+    std::mutex mutex;
+    std::condition_variable wake; // signalled on new work, a closed document, or quit
+    int generation = 0;     // see PreviewPane::renderGeneration_
+    QSet<int> wanted;       // pages the UI still wants for this generation
+    std::deque<Request> queue;
+    QString path;           // the document to render from; empty if none
+    int docId = 0;          // changes whenever path is (re)set
+    bool quit = false;
+
+    bool isWanted(int gen, int pageIndex) const {
+        return gen == generation && wanted.contains(pageIndex);
+    }
+};
+
+namespace {
+// Passed through poppler to the abort callback.
+struct AbortCheck {
+    PdfRenderShared* shared;
+    int generation;
+    int pageIndex;
+};
+
+bool shouldAbortRender(const QVariant& closure) {
+    auto check = reinterpret_cast<const AbortCheck*>(closure.value<quintptr>());
+    std::lock_guard<std::mutex> lock(check->shared->mutex);
+    return check->shared->quit || !check->shared->isWanted(check->generation, check->pageIndex);
+}
+}
+
+// Body of a render thread: takes requests from the shared queue, skips ones that
+// are no longer wanted, renders the rest with its own copy of the document, and
+// aborts a render (through poppler's abort callback) once it stops being wanted.
+// Results are delivered to the pane on the UI thread as queued calls; the pane
+// joins these threads before it is destroyed.
+void PreviewPane::pdfRenderLoop(PreviewPane* pane, std::shared_ptr<PdfRenderShared> shared) {
+    std::unique_ptr<Poppler::Document> doc;
+    int docId = -1;
+    for(;;) {
+        PdfRenderShared::Request req;
+        QString path;
+        int wantedDocId;
+        {
+            std::unique_lock<std::mutex> lock(shared->mutex);
+            while(!shared->quit && shared->queue.empty()) {
+                if(doc && shared->docId != docId) {
+                    doc.reset(); // the document was closed: free its memory now
+                    docId = -1;
+                }
+                shared->wake.wait(lock);
+            }
+            if(shared->quit) {
+                return;
+            }
+            req = shared->queue.front();
+            shared->queue.pop_front();
+            if(!shared->isWanted(req.generation, req.pageIndex)) {
+                continue;
+            }
+            path = shared->path;
+            wantedDocId = shared->docId;
+        }
+        if(docId != wantedDocId) {
+            doc = Poppler::Document::load(path);
+            if(doc) {
+                doc->setRenderHint(Poppler::Document::Antialiasing);
+                doc->setRenderHint(Poppler::Document::TextAntialiasing);
+            }
+            docId = wantedDocId;
+        }
+        QImage image;
+        if(std::unique_ptr<Poppler::Page> page = doc ? doc->page(req.pageIndex) : nullptr) {
+            AbortCheck check{shared.get(), req.generation, req.pageIndex};
+            image = page->renderToImage(req.dpi, req.dpi, -1, -1, -1, -1, Poppler::Page::Rotate0,
+                                        nullptr, nullptr, &shouldAbortRender,
+                                        QVariant::fromValue(reinterpret_cast<quintptr>(&check)));
+        }
+        {
+            // Claim the request, so a duplicate (cancelled, then requested again)
+            // is skipped. An aborted or no-longer-wanted render isn't reported.
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            if(req.generation != shared->generation || !shared->wanted.remove(req.pageIndex)) {
+                continue;
+            }
+        }
+        QMetaObject::invokeMethod(pane, [pane, req, image] {
+            pane->onPdfPageRendered(req.generation, req.pageIndex, image);
+        }, Qt::QueuedConnection);
+    }
+}
+#endif
+
 PreviewPane::PreviewPane(QWidget* parent) :
     QStackedWidget(parent),
     splitterHandle_(nullptr),
     splitterDragging_(false),
+#ifdef HAVE_POPPLER
+    renderShared_(std::make_shared<PdfRenderShared>()),
+    renderGeneration_(0),
+#endif
     renderedWidth_(0) {
+
+#ifdef HAVE_POPPLER
+    const int threadCount = QThread::idealThreadCount() > 1 ? 2 : 1;
+    for(int i = 0; i < threadCount; ++i) {
+        renderThreads_.emplace_back(&PreviewPane::pdfRenderLoop, this, renderShared_);
+    }
+#endif
 
     messageLabel_ = new QLabel(this);
     messageLabel_->setAlignment(Qt::AlignCenter);
@@ -118,7 +235,28 @@ PreviewPane::PreviewPane(QWidget* parent) :
     showMessage(tr("No file selected"));
 }
 
-PreviewPane::~PreviewPane() = default;
+PreviewPane::~PreviewPane() {
+#ifdef HAVE_POPPLER
+    {
+        std::lock_guard<std::mutex> lock(renderShared_->mutex);
+        renderShared_->quit = true; // also aborts renders in progress, where poppler can
+    }
+    renderShared_->wake.notify_all();
+    for(std::thread& thread : renderThreads_) {
+        thread.join();
+    }
+#endif
+}
+
+// Invalidate every outstanding render request and start a new generation.
+void PreviewPane::restartPdfRendering() {
+#ifdef HAVE_POPPLER
+    std::lock_guard<std::mutex> lock(renderShared_->mutex);
+    renderGeneration_ = ++renderShared_->generation;
+    renderShared_->wanted.clear();
+    renderShared_->queue.clear();
+#endif
+}
 
 void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
     if(!file) {
@@ -190,8 +328,11 @@ void PreviewPane::showPdf(const QString& filePath) {
         showMessage(pdfDoc_ ? tr("PDF is password protected") : tr("Cannot read PDF file"));
         return;
     }
-    pdfDoc_->setRenderHint(Poppler::Document::Antialiasing);
-    pdfDoc_->setRenderHint(Poppler::Document::TextAntialiasing);
+    {
+        std::lock_guard<std::mutex> lock(renderShared_->mutex);
+        renderShared_->path = filePath;
+        ++renderShared_->docId;
+    }
 
     const int numPages = pdfDoc_->numPages();
     pdfPageList_.reserve(numPages);
@@ -209,7 +350,7 @@ void PreviewPane::showPdf(const QString& filePath) {
         label->setMouseTracking(true);    // for the hand cursor over links
         label->installEventFilter(this);  // link hover and clicks
         pdfLayout_->addWidget(label, 0, Qt::AlignHCenter);
-        pdfPageList_.push_back({label, pts, false, false, {}});
+        pdfPageList_.push_back({label, pts, RenderStatus::Needed, false, false, {}});
     }
     pdfLayout_->addStretch();
 
@@ -236,7 +377,16 @@ void PreviewPane::clearPdf() {
     pdfForwardHistory_.clear();
     updateHistoryButtons();
 #ifdef HAVE_POPPLER
-    pdfDoc_.reset();
+    restartPdfRendering();
+    if(pdfDoc_) {
+        pdfDoc_.reset();
+        {
+            std::lock_guard<std::mutex> lock(renderShared_->mutex);
+            renderShared_->path.clear();
+            ++renderShared_->docId;
+        }
+        renderShared_->wake.notify_all(); // idle threads release their copies
+    }
 #endif
 }
 
@@ -270,58 +420,117 @@ void PreviewPane::relayoutPdfForWidth() {
 }
 
 void PreviewPane::layoutPdfPages() {
-    // Size every placeholder for the current width. Existing pixmaps are for the
-    // old width, so they're dropped and re-rendered on demand.
+    // Size every placeholder for the current width. Images rendered for the old
+    // width are scaled as stand-ins until the re-rendered ones arrive.
+    restartPdfRendering();
     renderedWidth_ = pdfScroll_->viewport()->width();
     const int targetWidth = qMax(50, renderedWidth_ - 2 * kPageSpacing);
     for(auto& page : pdfPageList_) {
         const int h = qRound(targetWidth * page.sizePts.height() / page.sizePts.width());
         page.label->setFixedSize(targetWidth, h);
-        page.label->clear();
-        page.rendered = false;
+        page.status = RenderStatus::Needed;
+        if(page.hasImage) {
+            const QPixmap old = page.label->pixmap();
+            const qreal dpr = old.devicePixelRatio();
+            QPixmap scaled = old.scaled(QSize(targetWidth, h) * dpr, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+            scaled.setDevicePixelRatio(dpr);
+            page.label->setPixmap(scaled);
+        }
     }
 }
 
 void PreviewPane::renderVisiblePdfPages() {
 #ifdef HAVE_POPPLER
     if(!pdfDoc_ || currentWidget() != pdfScroll_ || splitterDragging_) {
-        return; // while dragging the splitter, pages are drawn after release
+        return; // while dragging the splitter, pages are requested after release
     }
-    // Visible band in pdfPages_ coordinates.
+    // Bands in pdfPages_ coordinates.
     const int viewTop = pdfScroll_->verticalScrollBar()->value();
     const int viewH = pdfScroll_->viewport()->height();
+    const int viewBottom = viewTop + viewH;
     const int renderTop = viewTop - int(viewH * kPrefetchDistance);
-    const int renderBottom = viewTop + viewH + int(viewH * kPrefetchDistance);
+    const int renderBottom = viewBottom + int(viewH * kPrefetchDistance);
     const int keepTop = viewTop - int(viewH * kDropDistance);
-    const int keepBottom = viewTop + viewH + int(viewH * kDropDistance);
-    const qreal dpr = devicePixelRatioF();
+    const int keepBottom = viewBottom + int(viewH * kDropDistance);
 
+    std::vector<int> visible, prefetch; // new requests, visible pages first
+    std::vector<int> cancelled;
     // Page positions are computed rather than read from the labels' geometry, which
     // is only valid once the layout has run (not yet, right after showPdf()).
     int top = pdfLayout_->contentsMargins().top();
     for(size_t i = 0; i < pdfPageList_.size(); ++i) {
         PdfPage& page = pdfPageList_[i];
-        const QRect geom(0, top, page.label->width(), page.label->height());
-        top += geom.height() + pdfLayout_->spacing();
-        const bool near = geom.bottom() >= renderTop && geom.top() <= renderBottom;
-        if(near && !page.rendered) {
-            page.rendered = true; // even on failure: don't retry on every scroll
-            std::unique_ptr<Poppler::Page> pdfPage = pdfDoc_->page(int(i));
-            if(!pdfPage) {
-                continue;
-            }
-            const double dpi = 72.0 * geom.width() / page.sizePts.width() * dpr;
-            QImage img = pdfPage->renderToImage(dpi, dpi);
-            if(!img.isNull()) {
-                img.setDevicePixelRatio(dpr);
-                page.label->setPixmap(QPixmap::fromImage(img));
+        const int bottom = top + page.label->height() - 1;
+        const bool inRender = bottom >= renderTop && top <= renderBottom;
+        const bool inKeep = bottom >= keepTop && top <= keepBottom;
+        if(inRender) {
+            if(page.status == RenderStatus::Needed) {
+                (bottom >= viewTop && top <= viewBottom ? visible : prefetch).push_back(int(i));
             }
         }
-        else if(page.rendered && (geom.bottom() < keepTop || geom.top() > keepBottom)) {
-            page.label->clear();
-            page.rendered = false;
+        else {
+            if(page.status == RenderStatus::Pending) {
+                page.status = RenderStatus::Needed; // scrolled away before it was drawn
+                cancelled.push_back(int(i));
+            }
+            if(!inKeep && page.hasImage) {
+                page.label->clear();
+                page.hasImage = false;
+                page.status = RenderStatus::Needed;
+            }
+        }
+        top = bottom + 1 + pdfLayout_->spacing();
+    }
+    if(visible.empty() && prefetch.empty() && cancelled.empty()) {
+        return;
+    }
+
+    const qreal dpr = devicePixelRatioF();
+    auto request = [&](int i) {
+        PdfPage& page = pdfPageList_[i];
+        page.status = RenderStatus::Pending;
+        renderShared_->wanted.insert(i);
+        return PdfRenderShared::Request{renderGeneration_, i,
+                                        72.0 * page.label->width() / page.sizePts.width() * dpr};
+    };
+    {
+        std::lock_guard<std::mutex> lock(renderShared_->mutex);
+        for(int i : cancelled) {
+            renderShared_->wanted.remove(i); // its queued request will be skipped
+        }
+        // Visible pages go to the front, ahead of older look-ahead requests.
+        for(auto it = visible.rbegin(); it != visible.rend(); ++it) {
+            renderShared_->queue.push_front(request(*it));
+        }
+        for(int i : prefetch) {
+            renderShared_->queue.push_back(request(i));
         }
     }
+    renderShared_->wake.notify_all();
+#endif
+}
+
+void PreviewPane::onPdfPageRendered(int generation, int pageIndex, const QImage& image) {
+#ifdef HAVE_POPPLER
+    if(generation != renderGeneration_ || pageIndex < 0 || pageIndex >= int(pdfPageList_.size())) {
+        return; // for an older document or page width
+    }
+    PdfPage& page = pdfPageList_[pageIndex];
+    if(page.status != RenderStatus::Pending) {
+        return; // cancelled after the result was sent
+    }
+    page.status = RenderStatus::Current; // even on failure: don't retry on every scroll
+    if(!image.isNull()) {
+        QPixmap pixmap = QPixmap::fromImage(image);
+        // Rendered at the label's width times the screen scale.
+        pixmap.setDevicePixelRatio(qreal(image.width()) / page.label->width());
+        page.label->setPixmap(pixmap);
+        page.hasImage = true;
+    }
+#else
+    Q_UNUSED(generation);
+    Q_UNUSED(pageIndex);
+    Q_UNUSED(image);
 #endif
 }
 
@@ -499,11 +708,16 @@ bool PreviewPane::eventFilter(QObject* watched, QEvent* event) {
            && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
             splitterDragging_ = true;
             resizeTimer_->stop();
+            // Keep the page container at its current size during the drag. Otherwise
+            // every mouse move re-runs its layout, repositioning one widget per page,
+            // which makes the handle lag for long PDFs.
+            pdfScroll_->setWidgetResizable(false);
         }
         else if(event->type() == QEvent::MouseButtonRelease
                 && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton
                 && splitterDragging_) {
             splitterDragging_ = false;
+            pdfScroll_->setWidgetResizable(true);
             relayoutPdfForWidth();  // no-op if the width didn't change
             renderTimer_->start();  // pages that came into view meanwhile
         }
@@ -577,3 +791,4 @@ void PreviewPane::resizeEvent(QResizeEvent* event) {
 }
 
 } // namespace PCManFM
+

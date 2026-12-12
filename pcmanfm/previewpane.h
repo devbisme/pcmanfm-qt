@@ -23,8 +23,10 @@
 #include <QSizeF>
 #include <QUrl>
 #include <memory>
+#include <thread>
 #include <vector>
 
+class QImage;
 class QLabel;
 class QPlainTextEdit;
 class QScrollArea;
@@ -43,6 +45,10 @@ class Document;
 #endif
 
 namespace PCManFM {
+
+#ifdef HAVE_POPPLER
+struct PdfRenderShared;
+#endif
 
 // Shows the contents of the highlighted file: plain text for text files and
 // rendered pages for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
@@ -72,6 +78,11 @@ private:
     void clearPdf();
     void layoutPdfPages();
     void renderVisiblePdfPages();
+    void onPdfPageRendered(int generation, int pageIndex, const QImage& image);
+    void restartPdfRendering();
+#ifdef HAVE_POPPLER
+    static void pdfRenderLoop(PreviewPane* pane, std::shared_ptr<PdfRenderShared> shared);
+#endif
     void relayoutPdfForWidth();
     int pdfPageIndex(const QObject* label) const;
     int pdfPageTop(int pageIndex) const;
@@ -96,8 +107,6 @@ private:
     bool splitterDragging_;    // true while splitterHandle_ is held down
     QTimer* renderTimer_;   // coalesces scroll events into one render pass
 
-    // One entry per PDF page. Every page gets a correctly sized placeholder label
-    // so the scroll range is right; only pages near the viewport hold a pixmap.
     // A clickable link on a page: either in-document ("go to") or a web URL.
     struct PdfLink {
         QRectF area;        // on the source page, normalized to 0..1
@@ -105,10 +114,18 @@ private:
         double targetTop;   // normalized 0..1 position on the target page; < 0 if unspecified
         QUrl url;           // http(s) URL for a web link; empty for a go-to link
     };
+    // One entry per PDF page. Every page gets a correctly sized placeholder label
+    // so the scroll range is right; only pages near the viewport hold a pixmap.
+    enum class RenderStatus {
+        Needed,             // no image for the current width (yet)
+        Pending,            // requested from the render thread
+        Current             // done for the current width (possibly failed: no retry)
+    };
     struct PdfPage {
         QLabel* label;
         QSizeF sizePts;     // page size in points (1/72 inch)
-        bool rendered;
+        RenderStatus status;
+        bool hasImage;      // the label shows an image, possibly a scaled stale one
         bool linksLoaded;   // links are read from the document on first hover/click
         std::vector<PdfLink> links;
     };
@@ -126,7 +143,17 @@ private:
     QToolButton* backButton_;
     QToolButton* forwardButton_;
 #ifdef HAVE_POPPLER
-    std::unique_ptr<Poppler::Document> pdfDoc_;
+    std::unique_ptr<Poppler::Document> pdfDoc_;  // UI thread: page sizes and links
+    // Pages are rendered on background threads, each with its own copy of the
+    // document (poppler documents aren't safe to share between threads), so slow
+    // pages never block the UI. They take requests from a shared queue; requests
+    // and results are tagged with a generation that changes whenever the document
+    // or the page width does, and stale ones are dropped. There are two threads so
+    // that a stale page that poppler can't abort promptly (one huge image, say)
+    // doesn't hold up the pages that are wanted now.
+    std::vector<std::thread> renderThreads_;
+    std::shared_ptr<PdfRenderShared> renderShared_;
+    int renderGeneration_;
 #endif
 
     QString currentPath_;   // local path of the file now shown ("" if none)

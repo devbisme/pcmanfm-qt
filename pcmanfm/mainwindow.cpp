@@ -38,6 +38,8 @@
 #include <QDebug>
 #include <QItemSelectionModel>
 #include <QTimer>
+#include <QMouseEvent>
+#include <QPointer>
 
 #include "tabpage.h"
 #include "launcher.h"
@@ -59,6 +61,59 @@
 using namespace Fm;
 
 namespace PCManFM {
+
+namespace {
+// Merges the mouse moves of a splitter-handle drag. Without it, each move is
+// applied separately on platforms that don't merge them (Wayland; X11 does), and
+// when resizing is slow, e.g. a detailed view of a folder with thousands of
+// files, the moves pile up and the handle lags seconds behind the pointer.
+// Only the latest position is kept and applied once the queued events have been
+// handled; a pending one is applied before the button release.
+class SplitterDragCoalescer : public QObject {
+public:
+    explicit SplitterDragCoalescer(QObject* parent) : QObject(parent) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if(forwarding_) {
+            return false;
+        }
+        if(event->type() == QEvent::MouseMove
+           && (static_cast<QMouseEvent*>(event)->buttons() & Qt::LeftButton)) {
+            pending_.reset(static_cast<QMouseEvent*>(event)->clone());
+            target_ = watched;
+            if(!scheduled_) {
+                scheduled_ = true;
+                QTimer::singleShot(0, this, [this] {
+                    scheduled_ = false;
+                    flush();
+                });
+            }
+            return true;
+        }
+        if(event->type() == QEvent::MouseButtonRelease) {
+            flush();
+        }
+        return false;
+    }
+
+private:
+    void flush() {
+        if(pending_ && target_) {
+            std::unique_ptr<QMouseEvent> move = std::move(pending_);
+            forwarding_ = true;
+            QCoreApplication::sendEvent(target_, move.get());
+            forwarding_ = false;
+        }
+        pending_.reset();
+    }
+
+    std::unique_ptr<QMouseEvent> pending_;
+    QPointer<QObject> target_;
+    bool scheduled_ = false;
+    bool forwarding_ = false;
+};
+}
 
 ViewFrame::ViewFrame(QWidget* parent):
     QFrame(parent),
@@ -201,6 +256,12 @@ MainWindow::MainWindow(Fm::FilePath path):
     ui.splitter->addWidget(previewPane_);
     // Defer re-fitting the preview until a drag of its splitter handle ends.
     previewPane_->setSplitterHandle(ui.splitter->handle(ui.splitter->indexOf(previewPane_)));
+    // Installed after the preview pane's filter, so it sees events first: a merged
+    // move is applied before the pane handles the button release.
+    auto coalescer = new SplitterDragCoalescer(this);
+    for(int i = 1; i < ui.splitter->count(); ++i) {
+        ui.splitter->handle(i)->installEventFilter(coalescer);
+    }
     previewPane_->setVisible(settings.isPreviewPaneVisible());
     ui.actionPreviewPane->setChecked(settings.isPreviewPaneVisible());
 
