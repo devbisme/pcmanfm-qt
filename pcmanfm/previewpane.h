@@ -57,6 +57,10 @@ public:
     // Passing nullptr clears the pane.
     void setFile(const std::shared_ptr<const Fm::FileInfo>& file);
 
+    // The splitter handle that resizes this pane. While it is being dragged the
+    // contents are left as they are; they're re-fitted when the button is released.
+    void setSplitterHandle(QWidget* handle);
+
 protected:
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -68,6 +72,7 @@ private:
     void clearPdf();
     void layoutPdfPages();
     void renderVisiblePdfPages();
+    void relayoutPdfForWidth();
     int pdfPageIndex(const QObject* label) const;
     int pdfPageTop(int pageIndex) const;
     struct PdfLink;
@@ -87,6 +92,8 @@ private:
     QWidget* pdfPages_;
     QVBoxLayout* pdfLayout_;
     QTimer* resizeTimer_;   // debounces PDF re-layout while the pane is resized
+    QWidget* splitterHandle_;  // see setSplitterHandle(); owned by the splitter
+    bool splitterDragging_;    // true while splitterHandle_ is held down
     QTimer* renderTimer_;   // coalesces scroll events into one render pass
 
     // One entry per PDF page. Every page gets a correctly sized placeholder label

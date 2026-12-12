@@ -199,6 +199,8 @@ MainWindow::MainWindow(Fm::FilePath path):
     // preview pane (right of the folder views)
     previewPane_ = new PreviewPane(ui.splitter);
     ui.splitter->addWidget(previewPane_);
+    // Defer re-fitting the preview until a drag of its splitter handle ends.
+    previewPane_->setSplitterHandle(ui.splitter->handle(ui.splitter->indexOf(previewPane_)));
     previewPane_->setVisible(settings.isPreviewPaneVisible());
     ui.actionPreviewPane->setChecked(settings.isPreviewPaneVisible());
 

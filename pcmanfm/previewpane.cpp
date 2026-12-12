@@ -19,6 +19,7 @@
 #include <QDesktopServices>
 #include <QFile>
 #include <QFontDatabase>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -52,6 +53,8 @@ namespace PCManFM {
 
 PreviewPane::PreviewPane(QWidget* parent) :
     QStackedWidget(parent),
+    splitterHandle_(nullptr),
+    splitterDragging_(false),
     renderedWidth_(0) {
 
     messageLabel_ = new QLabel(this);
@@ -97,25 +100,13 @@ PreviewPane::PreviewPane(QWidget* parent) :
     connect(forwardButton_, &QToolButton::clicked, this, &PreviewPane::goForwardPdf);
     // The mouse's Back/Forward buttons also work over the gaps between pages.
     pdfScroll_->viewport()->installEventFilter(this);
+    // Home/End jump to the first/last page when the PDF view has focus.
+    pdfScroll_->installEventFilter(this);
 
     resizeTimer_ = new QTimer(this);
     resizeTimer_->setSingleShot(true);
     resizeTimer_->setInterval(150);
-    connect(resizeTimer_, &QTimer::timeout, this, [this] {
-        if(currentWidget() == pdfScroll_ && pdfScroll_->viewport()->width() != renderedWidth_) {
-            // Pages change height with width; keep the same relative position.
-            QScrollBar* sb = pdfScroll_->verticalScrollBar();
-            const double frac = sb->maximum() > 0 ? double(sb->value()) / sb->maximum() : 0.0;
-            layoutPdfPages();
-            // Apply the new page sizes now (the scroll area would otherwise do it
-            // later) so the scroll range is up to date before restoring the position.
-            pdfLayout_->activate();
-            pdfPages_->resize(pdfScroll_->viewport()->width(),
-                              qMax(pdfScroll_->viewport()->height(), pdfPages_->sizeHint().height()));
-            sb->setValue(qRound(frac * sb->maximum()));
-            renderTimer_->start(); // in case the value didn't change
-        }
-    });
+    connect(resizeTimer_, &QTimer::timeout, this, &PreviewPane::relayoutPdfForWidth);
 
     // Zero interval: runs after pending layout/scroll events, once per event-loop pass.
     renderTimer_ = new QTimer(this);
@@ -249,6 +240,35 @@ void PreviewPane::clearPdf() {
 #endif
 }
 
+void PreviewPane::setSplitterHandle(QWidget* handle) {
+    if(splitterHandle_) {
+        splitterHandle_->removeEventFilter(this);
+    }
+    splitterHandle_ = handle;
+    splitterDragging_ = false;
+    if(splitterHandle_) {
+        splitterHandle_->installEventFilter(this);
+    }
+}
+
+// Re-fit the PDF pages to the current width, keeping the same relative position.
+void PreviewPane::relayoutPdfForWidth() {
+    if(splitterDragging_ || currentWidget() != pdfScroll_
+       || pdfScroll_->viewport()->width() == renderedWidth_) {
+        return;
+    }
+    QScrollBar* sb = pdfScroll_->verticalScrollBar();
+    const double frac = sb->maximum() > 0 ? double(sb->value()) / sb->maximum() : 0.0;
+    layoutPdfPages();
+    // Apply the new page sizes now (the scroll area would otherwise do it
+    // later) so the scroll range is up to date before restoring the position.
+    pdfLayout_->activate();
+    pdfPages_->resize(pdfScroll_->viewport()->width(),
+                      qMax(pdfScroll_->viewport()->height(), pdfPages_->sizeHint().height()));
+    sb->setValue(qRound(frac * sb->maximum()));
+    renderTimer_->start(); // in case the value didn't change
+}
+
 void PreviewPane::layoutPdfPages() {
     // Size every placeholder for the current width. Existing pixmaps are for the
     // old width, so they're dropped and re-rendered on demand.
@@ -264,8 +284,8 @@ void PreviewPane::layoutPdfPages() {
 
 void PreviewPane::renderVisiblePdfPages() {
 #ifdef HAVE_POPPLER
-    if(!pdfDoc_ || currentWidget() != pdfScroll_) {
-        return;
+    if(!pdfDoc_ || currentWidget() != pdfScroll_ || splitterDragging_) {
+        return; // while dragging the splitter, pages are drawn after release
     }
     // Visible band in pdfPages_ coordinates.
     const int viewTop = pdfScroll_->verticalScrollBar()->value();
@@ -457,6 +477,39 @@ void PreviewPane::updateHistoryButtons() {
 }
 
 bool PreviewPane::eventFilter(QObject* watched, QEvent* event) {
+    // Home/End on the focused PDF view: first/last page. (The text view already
+    // scrolls to its top/bottom on these keys.)
+    if(watched == pdfScroll_ && event->type() == QEvent::KeyPress && !pdfPageList_.empty()) {
+        auto ke = static_cast<QKeyEvent*>(event);
+        if(ke->modifiers() == Qt::NoModifier || ke->modifiers() == Qt::KeypadModifier) {
+            if(ke->key() == Qt::Key_Home) {
+                goToPdfPage(0, -1.0);
+                return true;
+            }
+            if(ke->key() == Qt::Key_End) {
+                goToPdfPage(int(pdfPageList_.size()) - 1, -1.0);
+                return true;
+            }
+        }
+    }
+
+    // Splitter handle: hold off re-layout and rendering until the drag ends.
+    if(watched == splitterHandle_ && splitterHandle_) {
+        if(event->type() == QEvent::MouseButtonPress
+           && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+            splitterDragging_ = true;
+            resizeTimer_->stop();
+        }
+        else if(event->type() == QEvent::MouseButtonRelease
+                && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton
+                && splitterDragging_) {
+            splitterDragging_ = false;
+            relayoutPdfForWidth();  // no-op if the width didn't change
+            renderTimer_->start();  // pages that came into view meanwhile
+        }
+        return false; // the splitter still handles the drag itself
+    }
+
     // Mouse Back/Forward buttons anywhere over the PDF (pages or the gaps between them).
     if(event->type() == QEvent::MouseButtonRelease
        && (watched == pdfScroll_->viewport() || pdfPageIndex(watched) >= 0)) {
@@ -517,7 +570,7 @@ bool PreviewPane::eventFilter(QObject* watched, QEvent* event) {
 
 void PreviewPane::resizeEvent(QResizeEvent* event) {
     QStackedWidget::resizeEvent(event);
-    if(currentWidget() == pdfScroll_) {
+    if(currentWidget() == pdfScroll_ && !splitterDragging_) {
         resizeTimer_->start();   // width change: re-layout after resizing settles
         renderTimer_->start();   // height change: more pages may now be visible
     }
