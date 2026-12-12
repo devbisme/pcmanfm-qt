@@ -177,6 +177,7 @@
     <addaction name="menuView_Settings"/>
     <addaction name="separator"/>
     <addaction name="actionSidePane"/>
+    <addaction name="actionPreviewPane"/>
     <addaction name="menuToolbars"/>
     <addaction name="menuPathBarStyle"/>
     <addaction name="separator"/>
@@ -962,6 +963,17 @@
    </property>
    <property name="shortcut">
     <string>F9</string>
+   </property>
+  </action>
+  <action name="actionPreviewPane">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>P&amp;review Pane</string>
+   </property>
+   <property name="shortcut">
+    <string>Shift+F9</string>
    </property>
   </action>
   <action name="actionHiddenShortcuts">

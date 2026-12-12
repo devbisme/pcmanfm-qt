@@ -99,6 +99,8 @@ Settings::Settings():
     lastWindowMaximized_(false),
     splitterPos_(120),
     sidePaneVisible_(true),
+    previewPaneVisible_(false),
+    previewPaneWidth_(300),
     sidePaneMode_(Fm::SidePane::ModePlaces),
     showMenuBar_(true),
     splitView_(false),
@@ -360,6 +362,8 @@ bool Settings::loadFile(QString filePath) {
     splitViewTabsNum_ = settings.value(QStringLiteral("SplitViewTabsNum")).toInt();
     splitterPos_ = settings.value(QStringLiteral("SplitterPos"), 150).toInt();
     sidePaneVisible_ = settings.value(QStringLiteral("SidePaneVisible"), true).toBool();
+    previewPaneVisible_ = settings.value(QStringLiteral("PreviewPaneVisible"), false).toBool();
+    previewPaneWidth_ = qMax(50, settings.value(QStringLiteral("PreviewPaneWidth"), 300).toInt());
     sidePaneMode_ = sidePaneModeFromString(settings.value(QStringLiteral("SidePaneMode")).toString());
     showMenuBar_ = settings.value(QStringLiteral("ShowMenuBar"), true).toBool();
     splitView_ = settings.value(QStringLiteral("SplitView"), false).toBool();
@@ -538,6 +542,8 @@ bool Settings::saveFile(QString filePath) {
     settings.setValue(QStringLiteral("SplitViewTabsNum"), splitViewTabsNum_);
     settings.setValue(QStringLiteral("SplitterPos"), splitterPos_);
     settings.setValue(QStringLiteral("SidePaneVisible"), sidePaneVisible_);
+    settings.setValue(QStringLiteral("PreviewPaneVisible"), previewPaneVisible_);
+    settings.setValue(QStringLiteral("PreviewPaneWidth"), previewPaneWidth_);
     settings.setValue(QStringLiteral("SidePaneMode"), QString::fromUtf8(sidePaneModeToString(sidePaneMode_)));
     settings.setValue(QStringLiteral("ShowMenuBar"), showMenuBar_);
     settings.setValue(QStringLiteral("SplitView"), splitView_);

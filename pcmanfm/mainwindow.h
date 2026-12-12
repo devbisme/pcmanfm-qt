@@ -35,6 +35,7 @@
 #include <QToolButton>
 #include "launcher.h"
 #include "tabbar.h"
+#include "previewpane.h"
 #include <libfm-qt6/core/filepath.h>
 #include <libfm-qt6/core/bookmarks.h>
 
@@ -212,6 +213,7 @@ protected Q_SLOTS:
     void onSidePaneCreateNewFolderRequested(const Fm::FilePath &path);
     void onSidePaneModeChanged(Fm::SidePane::Mode mode);
     void on_actionSidePane_triggered(bool check);
+    void on_actionPreviewPane_triggered(bool check);
     void onSplitterMoved(int pos, int index);
     void onResetFocus();
 
@@ -259,6 +261,7 @@ private:
     void updateViewMenuForCurrentPage();
     void updateSelectedActions();
     void updateStatusBarForCurrentPage();
+    void updatePreviewPane();
     void setRTLIcons(bool isRTL);
     void createPathBar(bool usePathButtons);
     void addViewFrame(const Fm::FilePath& path);
@@ -272,6 +275,7 @@ private:
     Ui::MainWindow ui;
     Fm::PathEdit* pathEntry_;
     Fm::PathBar* pathBar_;
+    PreviewPane* previewPane_;
     QLabel* fsInfoLabel_;
     QLabel* searchingLabel_;
     QProgressBar* searchBusyIndicator_;

@@ -36,6 +36,8 @@
 #include <QStandardPaths>
 #include <QClipboard>
 #include <QDebug>
+#include <QItemSelectionModel>
+#include <QTimer>
 
 #include "tabpage.h"
 #include "launcher.h"
@@ -47,6 +49,7 @@
 #include <libfm-qt6/pathedit.h>
 #include <libfm-qt6/pathbar.h>
 #include <libfm-qt6/core/fileinfo.h>
+#include <libfm-qt6/proxyfoldermodel.h>
 #include <libfm-qt6/mountoperation.h>
 #include "ui_about.h"
 #include "ui_shortcuts.h"
@@ -124,6 +127,7 @@ MainWindow::MainWindow(Fm::FilePath path):
     QMainWindow(),
     pathEntry_(nullptr),
     pathBar_(nullptr),
+    previewPane_(nullptr),
     bookmarks_{Fm::Bookmarks::globalInstance()},
     fileLauncher_(this),
     rightClickIndex_(-1),
@@ -192,6 +196,12 @@ MainWindow::MainWindow(Fm::FilePath path):
     connect(ui.sidePane, &Fm::SidePane::modeChanged, this, &MainWindow::onSidePaneModeChanged);
     connect(ui.sidePane, &Fm::SidePane::hiddenPlaceSet, this, &MainWindow::onSettingHiddenPlace);
 
+    // preview pane (right of the folder views)
+    previewPane_ = new PreviewPane(ui.splitter);
+    ui.splitter->addWidget(previewPane_);
+    previewPane_->setVisible(settings.isPreviewPaneVisible());
+    ui.actionPreviewPane->setChecked(settings.isPreviewPaneVisible());
+
     // detect change of splitter position
     connect(ui.splitter, &QSplitter::splitterMoved, this, &MainWindow::onSplitterMoved);
 
@@ -227,10 +237,12 @@ MainWindow::MainWindow(Fm::FilePath path):
     ui.statusbar->addPermanentWidget(searchStopButton_);
 
     // setup the splitter
-    ui.splitter->setStretchFactor(1, 1); // only the right pane can be stretched
+    ui.splitter->setStretchFactor(1, 1); // only the folder views can be stretched
+    ui.splitter->setStretchFactor(2, 0);
     QList<int> sizes;
     sizes.append(settings.splitterPos());
     sizes.append(300);
+    sizes.append(settings.previewPaneWidth());
     ui.splitter->setSizes(sizes);
 
     // load bookmark menu
@@ -1633,6 +1645,7 @@ void MainWindow::updateUIForCurrentPage(bool setFocus) {
 
     // also update the enabled state of File and Edit actions
     updateSelectedActions();
+    updatePreviewPane();
     bool isWritable(false);
     bool isNative(false);
     if(tabPage && tabPage->folder()) {
@@ -1754,6 +1767,11 @@ void MainWindow::onTabPageStatusChanged(int type, QString statusText) {
     // Since TabPage::statusChanged is always emitted after View::selChanged,
     // there is no need to connect a separate slot to the latter signal
     updateSelectedActions();
+    if(tabPage == currentPage()) {
+        // Deferred: with keyboard navigation, Qt changes the selection before it moves
+        // the current index, and the preview should follow the current index.
+        QTimer::singleShot(0, this, &MainWindow::updatePreviewPane);
+    }
 }
 
 void MainWindow::onTabPageSearchingChanged(bool searching) {
@@ -1827,9 +1845,47 @@ void MainWindow::on_actionSidePane_triggered(bool checked) {
     ui.sidePane->setVisible(checked);
 }
 
-void MainWindow::onSplitterMoved(int pos, int /*index*/) {
+void MainWindow::on_actionPreviewPane_triggered(bool checked) {
     Application* app = static_cast<Application*>(qApp);
-    app->settings().setSplitterPos(pos);
+    app->settings().showPreviewPane(checked);
+    previewPane_->setVisible(checked);
+    updatePreviewPane();
+}
+
+void MainWindow::updatePreviewPane() {
+    if(!previewPane_ || !previewPane_->isVisible()) {
+        return; // don't read files nobody will see
+    }
+    std::shared_ptr<const Fm::FileInfo> file;
+    if(TabPage* page = currentPage()) {
+        // Preview the highlighted (current) item if it is selected; otherwise the
+        // first selected file. Nothing is shown when the selection is empty.
+        Fm::FolderView* view = page->folderView();
+        QItemSelectionModel* selModel = view ? view->selectionModel() : nullptr;
+        if(selModel && view->model()) {
+            QModelIndex cur = selModel->currentIndex();
+            if(cur.isValid() && selModel->isSelected(cur)) {
+                file = view->model()->fileInfoFromIndex(cur);
+            }
+        }
+        if(!file) {
+            auto files = page->selectedFiles();
+            if(!files.empty()) {
+                file = files.front();
+            }
+        }
+    }
+    previewPane_->setFile(file);
+}
+
+void MainWindow::onSplitterMoved(int pos, int index) {
+    Application* app = static_cast<Application*>(qApp);
+    if(index == 1) { // handle between side pane and folder views
+        app->settings().setSplitterPos(pos);
+    }
+    else if(index == 2 && previewPane_ && previewPane_->isVisible()) { // handle before the preview pane
+        app->settings().setPreviewPaneWidth(previewPane_->width());
+    }
 }
 
 void MainWindow::loadBookmarksMenu() {

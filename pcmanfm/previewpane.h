@@ -1,0 +1,131 @@
+/*
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with this program; if not, write to the Free Software Foundation, Inc.,
+    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+*/
+
+#ifndef FM_PREVIEWPANE_H
+#define FM_PREVIEWPANE_H
+
+#include <QStackedWidget>
+#include <QString>
+#include <QRectF>
+#include <QSizeF>
+#include <QUrl>
+#include <memory>
+#include <vector>
+
+class QLabel;
+class QPlainTextEdit;
+class QScrollArea;
+class QTimer;
+class QToolButton;
+class QVBoxLayout;
+
+namespace Fm {
+class FileInfo;
+}
+
+#ifdef HAVE_POPPLER
+namespace Poppler {
+class Document;
+}
+#endif
+
+namespace PCManFM {
+
+// Shows the contents of the highlighted file: plain text for text files and
+// rendered pages for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
+class PreviewPane : public QStackedWidget {
+    Q_OBJECT
+
+public:
+    explicit PreviewPane(QWidget* parent = nullptr);
+    ~PreviewPane() override;
+
+    // Show a preview of the file, or a placeholder message if it can't be previewed.
+    // Passing nullptr clears the pane.
+    void setFile(const std::shared_ptr<const Fm::FileInfo>& file);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    void showMessage(const QString& msg);
+    void showText(const QString& filePath);
+    void showPdf(const QString& filePath);
+    void clearPdf();
+    void layoutPdfPages();
+    void renderVisiblePdfPages();
+    int pdfPageIndex(const QObject* label) const;
+    int pdfPageTop(int pageIndex) const;
+    struct PdfLink;
+    const PdfLink* pdfLinkAt(int pageIndex, const QPoint& pos);
+    void goToPdfPage(int pageIndex, double top);
+    struct PdfPos;
+    PdfPos currentPdfPos() const;
+    void goBackPdf();
+    void goForwardPdf();
+    void stepPdfHistory(std::vector<PdfPos>& from, std::vector<PdfPos>& to);
+    static void pushPdfPos(std::vector<PdfPos>& stack, const PdfPos& pos);
+    void updateHistoryButtons();
+
+    QLabel* messageLabel_;
+    QPlainTextEdit* textView_;
+    QScrollArea* pdfScroll_;
+    QWidget* pdfPages_;
+    QVBoxLayout* pdfLayout_;
+    QTimer* resizeTimer_;   // debounces PDF re-layout while the pane is resized
+    QTimer* renderTimer_;   // coalesces scroll events into one render pass
+
+    // One entry per PDF page. Every page gets a correctly sized placeholder label
+    // so the scroll range is right; only pages near the viewport hold a pixmap.
+    // A clickable link on a page: either in-document ("go to") or a web URL.
+    struct PdfLink {
+        QRectF area;        // on the source page, normalized to 0..1
+        int targetPage;     // 0-based page index; -1 for a web link
+        double targetTop;   // normalized 0..1 position on the target page; < 0 if unspecified
+        QUrl url;           // http(s) URL for a web link; empty for a go-to link
+    };
+    struct PdfPage {
+        QLabel* label;
+        QSizeF sizePts;     // page size in points (1/72 inch)
+        bool rendered;
+        bool linksLoaded;   // links are read from the document on first hover/click
+        std::vector<PdfLink> links;
+    };
+    std::vector<PdfPage> pdfPageList_;
+
+    // Browser-style history of go-to link navigation, most recent last in each.
+    // Positions are page + fraction so they stay valid when the pane is resized.
+    struct PdfPos {
+        int page;           // 0-based page index
+        double frac;        // 0..1 position within that page
+    };
+    std::vector<PdfPos> pdfBackHistory_;
+    std::vector<PdfPos> pdfForwardHistory_; // filled by Back, cleared by following a link
+    // Arrow buttons floating over the PDF view; shown once there's any history.
+    QToolButton* backButton_;
+    QToolButton* forwardButton_;
+#ifdef HAVE_POPPLER
+    std::unique_ptr<Poppler::Document> pdfDoc_;
+#endif
+
+    QString currentPath_;   // local path of the file now shown ("" if none)
+    int renderedWidth_;     // viewport width the PDF pages were last laid out for
+};
+
+} // namespace PCManFM
+
+#endif // FM_PREVIEWPANE_H

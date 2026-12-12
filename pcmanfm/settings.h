@@ -594,6 +594,22 @@ public:
         sidePaneVisible_ = show;
     }
 
+    bool isPreviewPaneVisible() const {
+        return previewPaneVisible_;
+    }
+
+    void showPreviewPane(bool show) {
+        previewPaneVisible_ = show;
+    }
+
+    int previewPaneWidth() const {
+        return previewPaneWidth_;
+    }
+
+    void setPreviewPaneWidth(int width) {
+        previewPaneWidth_ = width;
+    }
+
     Fm::SidePane::Mode sidePaneMode() const {
         return sidePaneMode_;
     }
@@ -1164,6 +1180,8 @@ private:
     bool lastWindowMaximized_;
     int splitterPos_;
     bool sidePaneVisible_;
+    bool previewPaneVisible_;
+    int previewPaneWidth_;
     Fm::SidePane::Mode sidePaneMode_;
     bool showMenuBar_;
     bool splitView_;

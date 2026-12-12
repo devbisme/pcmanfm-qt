@@ -16,6 +16,7 @@ set(pcmanfm_SRCS
     settings.cpp
     bulkrename.cpp
     desktopentrydialog.cpp
+    previewpane.cpp
 )
 
 qt6_add_dbus_adaptor(pcmanfm_DBUS_SRCS
@@ -88,6 +89,19 @@ target_link_libraries(pcmanfm-qt
     LayerShellQtInterface
     fm-qt6
 )
+
+# Optional PDF rendering for the preview pane. Without poppler-qt6 the pane
+# still previews text files and shows a notice for PDFs.
+find_package(PkgConfig QUIET)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(POPPLER_QT6 IMPORTED_TARGET poppler-qt6)
+endif()
+if(POPPLER_QT6_FOUND)
+    target_compile_definitions(pcmanfm-qt PRIVATE HAVE_POPPLER)
+    target_link_libraries(pcmanfm-qt PkgConfig::POPPLER_QT6)
+else()
+    message(STATUS "poppler-qt6 not found: PDF preview disabled")
+endif()
 
 install(TARGETS pcmanfm-qt RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
