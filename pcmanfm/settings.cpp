@@ -24,6 +24,7 @@
 #include <QStringBuilder>
 #include <QSettings>
 #include <QApplication>
+#include <QFontDatabase>
 #include "desktopwindow.h"
 #include <libfm-qt6/utilities.h>
 #include <libfm-qt6/core/folderconfig.h>
@@ -364,6 +365,13 @@ bool Settings::loadFile(QString filePath) {
     sidePaneVisible_ = settings.value(QStringLiteral("SidePaneVisible"), true).toBool();
     previewPaneVisible_ = settings.value(QStringLiteral("PreviewPaneVisible"), false).toBool();
     previewPaneWidth_ = qMax(50, settings.value(QStringLiteral("PreviewPaneWidth"), 300).toInt());
+    auto readFont = [&settings](const QString& key, const QFont& fallback) {
+        QFont font;
+        const QString str = settings.value(key).toString();
+        return !str.isEmpty() && font.fromString(str) ? font : fallback;
+    };
+    previewDocumentFont_ = readFont(QStringLiteral("PreviewDocumentFont"), defaultPreviewDocumentFont());
+    previewTextFont_ = readFont(QStringLiteral("PreviewTextFont"), defaultPreviewTextFont());
     sidePaneMode_ = sidePaneModeFromString(settings.value(QStringLiteral("SidePaneMode")).toString());
     showMenuBar_ = settings.value(QStringLiteral("ShowMenuBar"), true).toBool();
     splitView_ = settings.value(QStringLiteral("SplitView"), false).toBool();
@@ -544,6 +552,17 @@ bool Settings::saveFile(QString filePath) {
     settings.setValue(QStringLiteral("SidePaneVisible"), sidePaneVisible_);
     settings.setValue(QStringLiteral("PreviewPaneVisible"), previewPaneVisible_);
     settings.setValue(QStringLiteral("PreviewPaneWidth"), previewPaneWidth_);
+    // Only a changed font is saved, so the default keeps following the system's.
+    auto writeFont = [&settings](const QString& key, const QFont& font, const QFont& fallback) {
+        if(font == fallback) {
+            settings.remove(key);
+        }
+        else {
+            settings.setValue(key, font.toString());
+        }
+    };
+    writeFont(QStringLiteral("PreviewDocumentFont"), previewDocumentFont_, defaultPreviewDocumentFont());
+    writeFont(QStringLiteral("PreviewTextFont"), previewTextFont_, defaultPreviewTextFont());
     settings.setValue(QStringLiteral("SidePaneMode"), QString::fromUtf8(sidePaneModeToString(sidePaneMode_)));
     settings.setValue(QStringLiteral("ShowMenuBar"), showMenuBar_);
     settings.setValue(QStringLiteral("SplitView"), splitView_);
@@ -1045,5 +1064,13 @@ void Settings::clearFolderSettings(const Fm::FilePath& path) const {
     }
 }
 
+
+QFont Settings::defaultPreviewDocumentFont() {
+    return QApplication::font();
+}
+
+QFont Settings::defaultPreviewTextFont() {
+    return QFontDatabase::systemFont(QFontDatabase::FixedFont);
+}
 
 } // namespace PCManFM

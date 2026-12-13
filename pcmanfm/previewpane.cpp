@@ -460,6 +460,7 @@ void PreviewPane::releaseBookDocument() {
 }
 
 void PreviewPane::clearTextViews() {
+    markdownPath_.clear();
     textView_->clear();
     releaseBookDocument();
     richTextView_->clear();
@@ -491,6 +492,7 @@ void PreviewPane::showMarkdown(const QString& filePath) {
     prepareRichTextView(filePath);
     richTextView_->document()->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
     finishRichTextView();
+    markdownPath_ = filePath;
 }
 
 // Rendered by Qt's rich-text engine, which supports a subset of HTML 4 and
@@ -678,6 +680,7 @@ void PreviewPane::onBookLoaded(int generation, const QString& filePath,
 }
 
 void PreviewPane::prepareRichTextView(const QString& filePath) {
+    markdownPath_.clear();
     clearPdf();
     clearImage();
     textView_->clear();
@@ -1041,6 +1044,24 @@ void PreviewPane::relayoutForSize() {
     }
     else {
         relayoutPdfForWidth();
+    }
+}
+
+void PreviewPane::setFonts(const QFont& documentFont, const QFont& textFont) {
+    textView_->setFont(textFont);
+    if(richTextView_->font() == documentFont) {
+        return;
+    }
+    // QTextEdit passes its font on to its document's default font. Sizes the
+    // document sets itself (in a book's stylesheet, say) aren't changed.
+    richTextView_->setFont(documentFont);
+    // Qt's Markdown import fixes heading sizes from the font it's given, so a
+    // Markdown file on show is read again, at the same relative position.
+    if(currentWidget() == richTextView_ && !markdownPath_.isEmpty()) {
+        QScrollBar* bar = richTextView_->verticalScrollBar();
+        const double frac = bar->maximum() > 0 ? double(bar->value()) / bar->maximum() : 0;
+        showMarkdown(QString(markdownPath_));
+        bar->setValue(qRound(frac * bar->maximum()));
     }
 }
 

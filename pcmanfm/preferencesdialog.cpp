@@ -252,6 +252,15 @@ void PreferencesDialog::initDisplayPage(Settings& settings) {
     ui.noItemTooltip->setChecked(settings.noItemTooltip());
     ui.noScrollPerPixel->setChecked(!settings.scrollPerPixel());
 
+    ui.previewDocumentFont->setFont(settings.previewDocumentFont());
+    ui.previewTextFont->setFont(settings.previewTextFont());
+    connect(ui.previewDocumentFontDefault, &QAbstractButton::clicked, this, [this] {
+        ui.previewDocumentFont->setFont(Settings::defaultPreviewDocumentFont());
+    });
+    connect(ui.previewTextFontDefault, &QAbstractButton::clicked, this, [this] {
+        ui.previewTextFont->setFont(Settings::defaultPreviewTextFont());
+    });
+
     // app restart warning
     connect(ui.showFullNames, &QAbstractButton::toggled, [this, &settings] (bool checked) {
        restartWarning(settings.showFullNames() != checked);
@@ -465,6 +474,8 @@ void PreferencesDialog::applyDisplayPage(Settings& settings) {
     settings.setShadowHidden(ui.shadowHidden->isChecked());
     settings.setNoItemTooltip(ui.noItemTooltip->isChecked());
     settings.setScrollPerPixel(!ui.noScrollPerPixel->isChecked());
+    settings.setPreviewDocumentFont(ui.previewDocumentFont->font());
+    settings.setPreviewTextFont(ui.previewTextFont->font());
     settings.setFolderViewCellMargins(QSize(ui.hMargin->value(), ui.vMargin->value()));
 }
 

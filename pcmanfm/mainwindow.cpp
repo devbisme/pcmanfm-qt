@@ -263,6 +263,7 @@ MainWindow::MainWindow(Fm::FilePath path):
         ui.splitter->handle(i)->installEventFilter(coalescer);
     }
     previewPane_->setVisible(settings.isPreviewPaneVisible());
+    previewPane_->setFonts(settings.previewDocumentFont(), settings.previewTextFont());
     ui.actionPreviewPane->setChecked(settings.isPreviewPaneVisible());
 
     // detect change of splitter position
@@ -2373,6 +2374,10 @@ void MainWindow::updateFromSettings(Settings& settings) {
 
     // side pane
     ui.sidePane->setIconSize(QSize(settings.sidePaneIconSize(), settings.sidePaneIconSize()));
+
+    if(previewPane_) {
+        previewPane_->setFonts(settings.previewDocumentFont(), settings.previewTextFont());
+    }
 
     // recent files
     int recentNumber = settings.getRecentFilesNumber();

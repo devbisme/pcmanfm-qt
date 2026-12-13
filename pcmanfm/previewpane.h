@@ -78,6 +78,10 @@ public:
     // contents are left as they are; they're re-fitted when the button is released.
     void setSplitterHandle(QWidget* handle);
 
+    // Fonts for Markdown, HTML and e-books, and for text files. A book or
+    // document already shown is re-laid out in the new font.
+    void setFonts(const QFont& documentFont, const QFont& textFont);
+
 protected:
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -210,6 +214,7 @@ private:
 #endif
 
     QString currentPath_;   // local path of the file now shown ("" if none)
+    QString markdownPath_;  // the Markdown file in the rich-text view, if any
     int renderedWidth_;     // viewport width the PDF pages were last laid out for
 };
 

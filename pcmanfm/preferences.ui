@@ -294,7 +294,7 @@
         </layout>
        </widget>
        <widget class="QWidget" name="displayPage">
-        <layout class="QVBoxLayout" name="verticalLayout_7" stretch="0,0,1">
+        <layout class="QVBoxLayout" name="verticalLayout_7" stretch="0,0,0,1">
          <item>
           <widget class="QGroupBox" name="groupBox_2">
            <property name="title">
@@ -524,6 +524,75 @@ A space is also reserved for 3 lines of text.</string>
                </size>
               </property>
              </spacer>
+            </item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QGroupBox" name="previewFontsGroup">
+           <property name="title">
+            <string>Preview pane fonts</string>
+           </property>
+           <layout class="QGridLayout" name="previewFontsLayout">
+            <item row="0" column="0">
+             <widget class="QLabel" name="previewDocumentFontLabel">
+              <property name="text">
+               <string>Markdown, HTML and e-books:</string>
+              </property>
+             </widget>
+            </item>
+            <item row="0" column="1">
+             <widget class="Fm::FontButton" name="previewDocumentFont">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="text">
+               <string/>
+              </property>
+             </widget>
+            </item>
+            <item row="0" column="2">
+             <widget class="QPushButton" name="previewDocumentFontDefault">
+              <property name="toolTip">
+               <string>Use the default font</string>
+              </property>
+              <property name="text">
+               <string>Default</string>
+              </property>
+             </widget>
+            </item>
+            <item row="1" column="0">
+             <widget class="QLabel" name="previewTextFontLabel">
+              <property name="text">
+               <string>Text files:</string>
+              </property>
+             </widget>
+            </item>
+            <item row="1" column="1">
+             <widget class="Fm::FontButton" name="previewTextFont">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+              <property name="text">
+               <string/>
+              </property>
+             </widget>
+            </item>
+            <item row="1" column="2">
+             <widget class="QPushButton" name="previewTextFontDefault">
+              <property name="toolTip">
+               <string>Use the default font</string>
+              </property>
+              <property name="text">
+               <string>Default</string>
+              </property>
+             </widget>
             </item>
            </layout>
           </widget>
@@ -1145,6 +1214,13 @@ Use a modifier key to clear a shortcut in the editing mode.</string>
    </item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>Fm::FontButton</class>
+   <extends>QPushButton</extends>
+   <header location="global">libfm-qt6/fontbutton.h</header>
+  </customwidget>
+ </customwidgets>
  <resources/>
  <connections>
   <connection>

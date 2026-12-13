@@ -602,6 +602,27 @@ public:
         previewPaneVisible_ = show;
     }
 
+    // Fonts of the preview pane: for Markdown, HTML and e-books, and for text
+    // files. They follow the system fonts unless they've been changed.
+    QFont previewDocumentFont() const {
+        return previewDocumentFont_;
+    }
+
+    void setPreviewDocumentFont(const QFont& font) {
+        previewDocumentFont_ = font;
+    }
+
+    QFont previewTextFont() const {
+        return previewTextFont_;
+    }
+
+    void setPreviewTextFont(const QFont& font) {
+        previewTextFont_ = font;
+    }
+
+    static QFont defaultPreviewDocumentFont();
+    static QFont defaultPreviewTextFont();
+
     int previewPaneWidth() const {
         return previewPaneWidth_;
     }
@@ -1182,6 +1203,8 @@ private:
     bool sidePaneVisible_;
     bool previewPaneVisible_;
     int previewPaneWidth_;
+    QFont previewDocumentFont_;
+    QFont previewTextFont_;
     Fm::SidePane::Mode sidePaneMode_;
     bool showMenuBar_;
     bool splitView_;
