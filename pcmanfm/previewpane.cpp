@@ -62,6 +62,16 @@ constexpr size_t kMaxPdfHistory = 100;
 
 namespace PCManFM {
 
+// State shared between the UI and the image thread; guarded by mutex.
+struct ImageLoadShared {
+    std::mutex mutex;
+    std::condition_variable wake; // signalled on a new request or quit
+    int generation = 0;     // bumped by every request and by clearing the image
+    bool hasRequest = false; // path is waiting to be decoded
+    QString path;
+    bool quit = false;
+};
+
 #ifdef HAVE_POPPLER
 // State shared between the UI and the render threads; guarded by mutex.
 // (Standard primitives rather than QMutex so ThreadSanitizer can check them.)
@@ -165,6 +175,8 @@ void PreviewPane::pdfRenderLoop(PreviewPane* pane, std::shared_ptr<PdfRenderShar
 PreviewPane::PreviewPane(QWidget* parent) :
     QStackedWidget(parent),
     movie_(nullptr),
+    imageShared_(std::make_shared<ImageLoadShared>()),
+    imageGeneration_(0),
     splitterHandle_(nullptr),
     splitterDragging_(false),
 #ifdef HAVE_POPPLER
@@ -173,6 +185,7 @@ PreviewPane::PreviewPane(QWidget* parent) :
 #endif
     renderedWidth_(0) {
 
+    imageThread_ = std::thread(&PreviewPane::imageLoadLoop, this, imageShared_);
 #ifdef HAVE_POPPLER
     const int threadCount = QThread::idealThreadCount() > 1 ? 2 : 1;
     for(int i = 0; i < threadCount; ++i) {
@@ -196,6 +209,13 @@ PreviewPane::PreviewPane(QWidget* parent) :
     imageView_->setAlignment(Qt::AlignCenter);
     imageView_->setMinimumSize(1, 1); // don't let the pixmap dictate the pane's size
     addWidget(imageView_);
+
+    imageLoadingTimer_ = new QTimer(this);
+    imageLoadingTimer_->setSingleShot(true);
+    imageLoadingTimer_->setInterval(200); // fast images never show it, so no flicker
+    connect(imageLoadingTimer_, &QTimer::timeout, this, [this] {
+        imageView_->setText(tr("Loading…"));
+    });
 
     pdfScroll_ = new QScrollArea(this);
     pdfScroll_->setWidgetResizable(true);
@@ -247,6 +267,12 @@ PreviewPane::PreviewPane(QWidget* parent) :
 }
 
 PreviewPane::~PreviewPane() {
+    {
+        std::lock_guard<std::mutex> lock(imageShared_->mutex);
+        imageShared_->quit = true;
+    }
+    imageShared_->wake.notify_all();
+    imageThread_.join(); // waits for an image being decoded, if any
 #ifdef HAVE_POPPLER
     {
         std::lock_guard<std::mutex> lock(renderShared_->mutex);
@@ -411,43 +437,111 @@ void PreviewPane::clearPdf() {
 void PreviewPane::showImage(const QString& filePath) {
     clearPdf();
     clearImage();
-    QImageReader reader(filePath);
-    reader.setAutoTransform(true); // honour the EXIF orientation of photos
-    // The type is detected from the contents, so a misnamed file still works.
-    if(reader.supportsAnimation() && reader.imageCount() > 1) {
+    {
+        std::lock_guard<std::mutex> lock(imageShared_->mutex);
+        imageGeneration_ = ++imageShared_->generation;
+        imageShared_->path = filePath;
+        imageShared_->hasRequest = true;
+    }
+    imageShared_->wake.notify_all();
+    // Show the (empty) image view right away rather than leave the previous
+    // file's preview up while this one loads.
+    textView_->clear();
+    setCurrentWidget(imageView_);
+    imageLoadingTimer_->start();
+}
+
+// Runs on imageThread_: decodes the requested images, one at a time.
+void PreviewPane::imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShared> shared) {
+    for(;;) {
+        QString path;
+        int gen;
+        {
+            std::unique_lock<std::mutex> lock(shared->mutex);
+            shared->wake.wait(lock, [&] { return shared->quit || shared->hasRequest; });
+            if(shared->quit) {
+                return;
+            }
+            path = shared->path;
+            gen = shared->generation;
+            shared->hasRequest = false;
+        }
+
+        QImageReader reader(path);
+        reader.setAutoTransform(true); // honour the EXIF orientation of photos
+        // The type is detected from the contents, so a misnamed file still works.
+        const bool animated = reader.supportsAnimation() && reader.imageCount() > 1;
+        if(animated) {
+            // Played by a QMovie on the UI thread; the first frame read below is
+            // the fallback if that fails. (Re-open: imageCount() may have read ahead.)
+            reader.setFileName(path);
+        }
+        else {
+            const QSize fullSize = reader.size();
+            if(fullSize.isValid() && qMax(fullSize.width(), fullSize.height()) > kMaxImageSide) {
+                // Decoding at the reduced size is much faster for JPEGs (libjpeg scales
+                // while decoding), and keeps memory bounded for every format.
+                // Note: size() is before the EXIF rotation, as setScaledSize() expects.
+                reader.setScaledSize(fullSize.scaled(kMaxImageSide, kMaxImageSide, Qt::KeepAspectRatio));
+            }
+        }
+        // Can't be interrupted: a newer request waits for this one to finish.
+        const QImage image = reader.read();
+        const QString error = image.isNull() ? reader.errorString() : QString();
+
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            if(shared->quit) {
+                return;
+            }
+            if(gen != shared->generation) {
+                continue; // superseded while decoding; don't bother the UI
+            }
+        }
+        // Queued to the UI thread; dropped by Qt if the pane is gone by then
+        // (it can't be, while this thread runs: the destructor joins it first).
+        QMetaObject::invokeMethod(pane, [pane, gen, path, image, animated, error] {
+            pane->onImageLoaded(gen, path, image, animated, error);
+        }, Qt::QueuedConnection);
+    }
+}
+
+void PreviewPane::onImageLoaded(int generation, const QString& filePath, const QImage& image,
+                                bool animated, const QString& error) {
+    if(generation != imageGeneration_ || currentWidget() != imageView_) {
+        return; // another file was selected meanwhile
+    }
+    imageLoadingTimer_->stop();
+    imageView_->clear(); // the "Loading…" text, if shown
+    if(animated) {
         movie_ = new QMovie(filePath, QByteArray(), this);
         if(movie_->isValid()) {
             connect(movie_, &QMovie::frameChanged, this, [this] {
                 image_ = movie_->currentImage();
                 fitImage();
             });
-            textView_->clear();
-            setCurrentWidget(imageView_);
             movie_->start();
             return;
         }
-        clearImage(); // fall back to the first frame as a still image
+        delete movie_; // fall back to the first frame as a still image
+        movie_ = nullptr;
     }
-    const QSize fullSize = reader.size();
-    if(fullSize.isValid() && qMax(fullSize.width(), fullSize.height()) > kMaxImageSide) {
-        // Decoding at the reduced size is much faster for JPEGs (libjpeg scales
-        // while decoding), and keeps memory bounded for every format.
-        // Note: size() is before the EXIF rotation, as setScaledSize() expects.
-        reader.setScaledSize(fullSize.scaled(kMaxImageSide, kMaxImageSide, Qt::KeepAspectRatio));
-    }
-    // TODO: decoding runs on the UI thread; a very large PNG (tens of megapixels,
-    // which libpng can't decode at a reduced size) can take a noticeable moment.
-    image_ = reader.read();
-    if(image_.isNull()) {
-        showMessage(tr("Cannot read image:\n%1").arg(reader.errorString()));
+    if(image.isNull()) {
+        showMessage(tr("Cannot read image:\n%1").arg(error));
         return;
     }
-    textView_->clear();
-    setCurrentWidget(imageView_);
+    image_ = image;
     fitImage();
 }
 
 void PreviewPane::clearImage() {
+    imageLoadingTimer_->stop();
+    {
+        // Cancel a pending request; a result for one in progress will be dropped.
+        std::lock_guard<std::mutex> lock(imageShared_->mutex);
+        imageGeneration_ = ++imageShared_->generation;
+        imageShared_->hasRequest = false;
+    }
     if(movie_) {
         movie_->stop();
         delete movie_;

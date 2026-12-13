@@ -47,6 +47,7 @@ class Document;
 
 namespace PCManFM {
 
+struct ImageLoadShared;
 #ifdef HAVE_POPPLER
 struct PdfRenderShared;
 #endif
@@ -80,6 +81,9 @@ private:
     void clearPdf();
     void showImage(const QString& filePath);
     void clearImage();
+    void onImageLoaded(int generation, const QString& filePath, const QImage& image,
+                       bool animated, const QString& error);
+    static void imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShared> shared);
     void fitImage();
     void relayoutForSize();
     void layoutPdfPages();
@@ -108,6 +112,13 @@ private:
     QLabel* imageView_;
     QImage image_;          // still image, or the current frame of movie_
     QMovie* movie_;         // animated GIF being played; nullptr otherwise
+    // Images are decoded on a background thread so big ones don't block the UI.
+    // It takes one request at a time; a newer request replaces one not yet
+    // started, and results for anything but the latest request are dropped.
+    std::shared_ptr<ImageLoadShared> imageShared_;
+    std::thread imageThread_;
+    int imageGeneration_;   // tags the latest request; see ImageLoadShared
+    QTimer* imageLoadingTimer_; // shows "Loading…" if decoding takes a while
     QScrollArea* pdfScroll_;
     QWidget* pdfPages_;
     QVBoxLayout* pdfLayout_;
