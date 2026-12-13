@@ -1,3 +1,12 @@
+pcmanfm-qt-2.6.0a0 / 2026-12-12
+================================
+ * Added an optional preview pane (View → Preview Pane, Shift+F9; hidden by default) for the highlighted file.
+ * Preview of text files (first 256 KiB).
+ * Preview of PDF files with poppler-qt6 (optional build dependency): pages are rendered in background threads as they scroll into view; in-document links, web links opening in the default browser, Back/Forward buttons, and Home/End for the first/last page.
+ * Preview of PNG, JPEG, GIF (animated) and SVG images, decoded in a background thread and scaled to fit, with a checkerboard behind transparent images.
+ * The preview is re-fitted when a drag of its splitter handle ends, not during it.
+ * Smoother splitter dragging on Wayland in large folders, by merging mouse moves.
+
 pcmanfm-qt-2.5.0 / 2026-11-05
 ==============================
  * Incremental search is supported by adding an optional stop button to status-bar (disabled by default).
