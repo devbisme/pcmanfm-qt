@@ -15,6 +15,7 @@
 */
 
 #include "previewpane.h"
+#include "ebookreader.h"
 
 #include <QDesktopServices>
 #include <QFile>
@@ -34,6 +35,7 @@
 #include <QSet>
 #include <QStringDecoder>
 #include <QThread>
+#include <QtMath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -56,6 +58,8 @@ namespace {
 constexpr qint64 kMaxTextBytes = 256 * 1024;
 // HTML is mostly markup (and often inline styles and scripts), so more is read.
 constexpr qint64 kMaxHtmlBytes = 1024 * 1024;
+// E-books: the HTML of the first chapters, laid out on the UI thread like HTML files.
+constexpr qint64 kMaxBookChars = 512 * 1024;
 constexpr int kPageSpacing = 8;
 // Still images larger than this (device pixels, longest side) are decoded at
 // this size instead, which bounds memory use; the pane is never that big anyway.
@@ -72,6 +76,19 @@ constexpr size_t kMaxPdfHistory = 100;
 namespace PCManFM {
 
 // State shared between the UI and the image thread; guarded by mutex.
+struct BookLoadShared {
+    std::mutex mutex;
+    std::condition_variable wake; // signalled on a new request or quit
+    int generation = 0;     // bumped by every request and by cancelling
+    bool hasRequest = false;
+    QString path;
+    EbookFormat format = EbookFormat::Epub;
+    QSize coverBox;         // device pixels
+    int imageWidth = 0;     // device pixels
+    qreal dpr = 1;
+    bool quit = false;
+};
+
 struct ImageLoadShared {
     std::mutex mutex;
     std::condition_variable wake; // signalled on a new request or quit
@@ -188,6 +205,8 @@ PreviewPane::PreviewPane(QWidget* parent) :
     imageShared_(std::make_shared<ImageLoadShared>()),
     imageGeneration_(0),
     imageIsVector_(false),
+    bookShared_(std::make_shared<BookLoadShared>()),
+    bookGeneration_(0),
     splitterHandle_(nullptr),
     splitterDragging_(false),
 #ifdef HAVE_POPPLER
@@ -197,6 +216,7 @@ PreviewPane::PreviewPane(QWidget* parent) :
     renderedWidth_(0) {
 
     imageThread_ = std::thread(&PreviewPane::imageLoadLoop, this, imageShared_);
+    bookThread_ = std::thread(&PreviewPane::bookLoadLoop, this, bookShared_);
 #ifdef HAVE_POPPLER
     const int threadCount = QThread::idealThreadCount() > 1 ? 2 : 1;
     for(int i = 0; i < threadCount; ++i) {
@@ -249,6 +269,13 @@ PreviewPane::PreviewPane(QWidget* parent) :
     imageLoadingTimer_->setInterval(200); // fast images never show it, so no flicker
     connect(imageLoadingTimer_, &QTimer::timeout, this, [this] {
         imageView_->setText(tr("Loading…"));
+    });
+
+    bookLoadingTimer_ = new QTimer(this);
+    bookLoadingTimer_->setSingleShot(true);
+    bookLoadingTimer_->setInterval(200);
+    connect(bookLoadingTimer_, &QTimer::timeout, this, [this] {
+        messageLabel_->setText(tr("Loading…"));
     });
 
     pdfScroll_ = new QScrollArea(this);
@@ -307,6 +334,12 @@ PreviewPane::~PreviewPane() {
     }
     imageShared_->wake.notify_all();
     imageThread_.join(); // waits for an image being decoded, if any
+    {
+        std::lock_guard<std::mutex> lock(bookShared_->mutex);
+        bookShared_->quit = true;
+    }
+    bookShared_->wake.notify_all();
+    bookThread_.join(); // waits for a book being read, if any
 #ifdef HAVE_POPPLER
     {
         std::lock_guard<std::mutex> lock(renderShared_->mutex);
@@ -331,11 +364,13 @@ void PreviewPane::restartPdfRendering() {
 
 void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
     if(!file) {
+        cancelBook();
         currentPath_.clear();
         showMessage(tr("No file selected"));
         return;
     }
     if(file->isDir()) {
+        cancelBook();
         currentPath_.clear();
         showMessage(tr("No preview for folders"));
         return;
@@ -343,6 +378,7 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
 
     auto path = file->path();
     if(!path.isNative()) {
+        cancelBook();
         currentPath_.clear();
         showMessage(tr("Preview is only available for local files"));
         return;
@@ -352,6 +388,7 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
         return; // already showing this file
     }
     currentPath_ = localPath;
+    cancelBook();
 
     const auto& mime = file->mimeType();
     const QString mimeName = mime ? QString::fromUtf8(mime->name()) : QString();
@@ -362,6 +399,16 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
             || mimeName == QLatin1String("image/gif") || mimeName == QLatin1String("image/svg+xml")
             || mimeName == QLatin1String("image/svg+xml-compressed")) {
         showImage(localPath);
+    }
+    else if(mimeName == QLatin1String("application/epub+zip")) {
+        showBook(localPath, EbookFormat::Epub);
+    }
+    else if(mimeName == QLatin1String("application/x-mobipocket-ebook")
+            || mimeName == QLatin1String("application/vnd.amazon.mobi8-ebook")
+            || mimeName == QLatin1String("application/x-mobi8-ebook")
+            // .azw has no type of its own in shared-mime-info.
+            || localPath.endsWith(QLatin1String(".azw"), Qt::CaseInsensitive)) {
+        showBook(localPath, EbookFormat::Mobi);
     }
     else if(mimeName == QLatin1String("text/markdown") || mimeName == QLatin1String("text/x-markdown")) {
         showMarkdown(localPath);
@@ -456,6 +503,136 @@ void PreviewPane::showHtml(const QString& filePath) {
 }
 
 // Clear the other views and point relative image paths at the file's folder.
+void PreviewPane::showBook(const QString& filePath, EbookFormat format) {
+    if(!ebookFormatSupported(format)) {
+        showMessage(format == EbookFormat::Epub ? tr("EPUB preview is not available:\nbuilt without libarchive")
+                                                : tr("MOBI/AZW preview is not available:\nbuilt without libmobi"));
+        return;
+    }
+    // Blank rather than the previous file's preview while this one loads.
+    showMessage(QString());
+
+    // Images are scaled to the view's width now; they're not re-fitted when the
+    // pane is resized. All stack pages share the stack's size, so the hidden
+    // view's size is already right.
+    const qreal dpr = richTextView_->devicePixelRatioF();
+    const QSize view = richTextView_->viewport()->size();
+    const int margin = qCeil(richTextView_->document()->documentMargin());
+    const int width = qMax(1, view.width() - 2 * margin - style()->pixelMetric(QStyle::PM_ScrollBarExtent));
+    {
+        std::lock_guard<std::mutex> lock(bookShared_->mutex);
+        bookGeneration_ = ++bookShared_->generation;
+        bookShared_->path = filePath;
+        bookShared_->format = format;
+        // Room for the title under the cover.
+        bookShared_->coverBox = (QSizeF(width, qMax(1, view.height() * 3 / 4)) * dpr).toSize();
+        bookShared_->imageWidth = qMax(1, qRound(width * dpr));
+        bookShared_->dpr = dpr;
+        bookShared_->hasRequest = true;
+    }
+    bookShared_->wake.notify_all();
+    bookLoadingTimer_->start();
+}
+
+void PreviewPane::cancelBook() {
+    bookLoadingTimer_->stop();
+    std::lock_guard<std::mutex> lock(bookShared_->mutex);
+    bookGeneration_ = ++bookShared_->generation; // a result in progress will be dropped
+    bookShared_->hasRequest = false;
+}
+
+void PreviewPane::bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared> shared) {
+    for(;;) {
+        QString path;
+        EbookFormat format;
+        QSize coverBox;
+        int imageWidth;
+        qreal dpr;
+        int gen;
+        {
+            std::unique_lock<std::mutex> lock(shared->mutex);
+            shared->wake.wait(lock, [&] { return shared->quit || shared->hasRequest; });
+            if(shared->quit) {
+                return;
+            }
+            path = shared->path;
+            format = shared->format;
+            coverBox = shared->coverBox;
+            imageWidth = shared->imageWidth;
+            dpr = shared->dpr;
+            gen = shared->generation;
+            shared->hasRequest = false;
+        }
+        auto book = std::make_shared<EbookPreview>();
+        QString error;
+        if(!readEbook(path, format, int(kMaxBookChars), coverBox, imageWidth, dpr, *book, error)) {
+            book.reset();
+        }
+        QMetaObject::invokeMethod(pane, [pane, gen, path, book, error] {
+            pane->onBookLoaded(gen, path, book, error);
+        }, Qt::QueuedConnection);
+    }
+}
+
+void PreviewPane::onBookLoaded(int generation, const QString& filePath,
+                               const std::shared_ptr<EbookPreview>& book, const QString& error) {
+    if(generation != bookGeneration_) {
+        return; // another file was selected meanwhile
+    }
+    bookLoadingTimer_->stop();
+    if(!book) {
+        showMessage(tr("Cannot read book:\n%1").arg(error));
+        return;
+    }
+
+    QString css = book->css;
+    css.replace(QLatin1String("</"), QLatin1String("<\\/")); // can't end the <style> element early
+    QString html = QLatin1String("<html><head><style>") + css + QLatin1String("</style></head><body>");
+    if(!book->cover.isNull()) {
+        html += QLatin1String("<p align=\"center\"><img src=\"ebook-res:cover\"></p>");
+    }
+    if(!book->title.isEmpty()) {
+        html += QLatin1String("<h2 align=\"center\">") + book->title.toHtmlEscaped() + QLatin1String("</h2>");
+    }
+    if(!book->author.isEmpty()) {
+        html += QLatin1String("<p align=\"center\"><i>") + book->author.toHtmlEscaped() + QLatin1String("</i></p>");
+    }
+    QString notice;
+    if(book->drm) {
+        notice = tr("This book is DRM-protected, so its text can't be shown.");
+    }
+    else if(book->replica) {
+        notice = tr("This is a Print Replica book, which has no text to show.");
+    }
+    else if(book->bodyHtml.isEmpty()) {
+        notice = tr("This book has no text to show.");
+    }
+    if(!notice.isEmpty()) {
+        html += QLatin1String("<p align=\"center\"><i>") + notice.toHtmlEscaped() + QLatin1String("</i></p>");
+    }
+    else {
+        html += QLatin1String("<hr>") + book->bodyHtml;
+    }
+    if(book->truncated) {
+        html += QLatin1String("<p><i>") + tr("[Preview shows only the beginning of the book]").toHtmlEscaped()
+                + QLatin1String("</i></p>");
+    }
+    html += QLatin1String("</body></html>");
+
+    prepareRichTextView(filePath);
+    QTextDocument* doc = richTextView_->document();
+    // Added before setHtml(), which looks up image sizes as it reads the HTML.
+    // "ebook-res:" names have a scheme, so the folder base URL leaves them alone.
+    if(!book->cover.isNull()) {
+        doc->addResource(QTextDocument::ImageResource, QUrl(QStringLiteral("ebook-res:cover")), book->cover);
+    }
+    for(auto it = book->images.cbegin(); it != book->images.cend(); ++it) {
+        doc->addResource(QTextDocument::ImageResource, QUrl(it.key()), it.value());
+    }
+    doc->setHtml(html);
+    finishRichTextView();
+}
+
 void PreviewPane::prepareRichTextView(const QString& filePath) {
     clearPdf();
     clearImage();

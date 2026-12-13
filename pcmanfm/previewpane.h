@@ -49,13 +49,17 @@ class Document;
 namespace PCManFM {
 
 struct ImageLoadShared;
+struct BookLoadShared;
+struct EbookPreview;
+enum class EbookFormat;
 #ifdef HAVE_POPPLER
 struct PdfRenderShared;
 #endif
 
 // Shows the contents of the highlighted file: plain text for text files,
 // rendered Markdown and HTML (Qt's rich-text subset: no scripts, nothing
-// fetched from the network),
+// fetched from the network), the beginning of EPUB/MOBI/AZW e-books with their
+// cover (EPUB needs libarchive and MOBI/AZW libmobi at build time),
 // PNG/JPEG/GIF/SVG images scaled to fit (animated GIFs play), and rendered pages
 // for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
 class PreviewPane : public QStackedWidget {
@@ -87,6 +91,11 @@ private:
     bool readTextFile(const QString& filePath, QString& text);
     void clearTextViews();
     void scrollRichTextToAnchor(const QString& anchor);
+    void showBook(const QString& filePath, EbookFormat format);
+    void cancelBook();
+    void onBookLoaded(int generation, const QString& filePath,
+                      const std::shared_ptr<EbookPreview>& book, const QString& error);
+    static void bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared> shared);
     void showPdf(const QString& filePath);
     void clearPdf();
     void showImage(const QString& filePath);
@@ -134,6 +143,12 @@ private:
     QString imagePath_;     // the image file shown or being loaded
     bool imageIsVector_;    // SVG: re-rendered for each new pane size instead of scaled
     QSize vectorBox_;       // device-pixel box the SVG was last requested to fit
+    // E-books are unpacked on their own background thread, which works like the
+    // image one: the latest request wins and stale results are dropped.
+    std::shared_ptr<BookLoadShared> bookShared_;
+    std::thread bookThread_;
+    int bookGeneration_;
+    QTimer* bookLoadingTimer_; // shows "Loading…" if the book takes a while
     QScrollArea* pdfScroll_;
     QWidget* pdfPages_;
     QVBoxLayout* pdfLayout_;

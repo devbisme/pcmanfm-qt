@@ -17,6 +17,7 @@ set(pcmanfm_SRCS
     bulkrename.cpp
     desktopentrydialog.cpp
     previewpane.cpp
+    ebookreader.cpp
 )
 
 qt6_add_dbus_adaptor(pcmanfm_DBUS_SRCS
@@ -101,6 +102,24 @@ if(POPPLER_QT6_FOUND)
     target_link_libraries(pcmanfm-qt PkgConfig::POPPLER_QT6)
 else()
     message(STATUS "poppler-qt6 not found: PDF preview disabled")
+endif()
+
+# Optional e-book previews: EPUB needs libarchive, MOBI/AZW needs libmobi.
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(LIBARCHIVE IMPORTED_TARGET libarchive)
+    pkg_check_modules(LIBMOBI IMPORTED_TARGET libmobi)
+endif()
+if(LIBARCHIVE_FOUND)
+    target_compile_definitions(pcmanfm-qt PRIVATE HAVE_LIBARCHIVE)
+    target_link_libraries(pcmanfm-qt PkgConfig::LIBARCHIVE)
+else()
+    message(STATUS "libarchive not found: EPUB preview disabled")
+endif()
+if(LIBMOBI_FOUND)
+    target_compile_definitions(pcmanfm-qt PRIVATE HAVE_LIBMOBI)
+    target_link_libraries(pcmanfm-qt PkgConfig::LIBMOBI)
+else()
+    message(STATUS "libmobi not found: MOBI/AZW preview disabled")
 endif()
 
 install(TARGETS pcmanfm-qt RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
