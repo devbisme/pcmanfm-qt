@@ -1,6 +1,7 @@
 pcmanfm-qt-2.6.0a1 / 2026-12-12
 ================================
  * Preview of Markdown files, rendered (GitHub dialect: tables, task lists, strikethrough), with images loaded from the file's folder, web links opening in the default browser, and links to headings jumping to them.
+ * Preview of HTML files, rendered with Qt's rich-text engine (a subset of HTML 4 and CSS; no scripts are run and nothing is fetched from the network), with images loaded from the file's folder, web links opening in the default browser, and in-page links.
 
 pcmanfm-qt-2.6.0a0 / 2026-12-12
 ================================
