@@ -29,7 +29,7 @@ enum class EbookFormat {
     Mobi  // MOBI, AZW and AZW3; needs libmobi
 };
 
-// The beginning of an e-book, extracted for the preview pane.
+// An e-book's text and cover, extracted for the preview pane.
 struct EbookPreview {
     QString title;
     QString author;
@@ -37,7 +37,7 @@ struct EbookPreview {
     QString css;            // the book's stylesheets
     QString bodyHtml;       // the chapters in reading order, links rewritten
     QHash<QString, QImage> images; // images used by bodyHtml, by their "ebook-res:N" name
-    bool truncated = false; // bodyHtml is only the beginning of the book
+    bool truncated = false; // bodyHtml was cut at maxChars
     bool drm = false;       // the text is encrypted: only metadata and the cover
     bool replica = false;   // Kindle Print Replica (a PDF inside): no text
 };

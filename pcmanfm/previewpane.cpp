@@ -23,6 +23,8 @@
 #include <QAbstractTextDocumentLayout>
 #include <QTextBlock>
 #include <QTextBrowser>
+#include <QTextDocument>
+#include <QFont>
 #include <QToolTip>
 #include <QFontDatabase>
 #include <QKeyEvent>
@@ -58,8 +60,9 @@ namespace {
 constexpr qint64 kMaxTextBytes = 256 * 1024;
 // HTML is mostly markup (and often inline styles and scripts), so more is read.
 constexpr qint64 kMaxHtmlBytes = 1024 * 1024;
-// E-books: the HTML of the first chapters, laid out on the UI thread like HTML files.
-constexpr qint64 kMaxBookChars = 512 * 1024;
+// E-books are shown whole, up to this much HTML (several thousand pages); the
+// document is built on a background thread and Qt lays it out in steps.
+constexpr qint64 kMaxBookChars = 16 * 1024 * 1024;
 constexpr int kPageSpacing = 8;
 // Still images larger than this (device pixels, longest side) are decoded at
 // this size instead, which bounds memory use; the pane is never that big anyway.
@@ -86,6 +89,7 @@ struct BookLoadShared {
     QSize coverBox;         // device pixels
     int imageWidth = 0;     // device pixels
     qreal dpr = 1;
+    QFont font;             // the view's font, for the document built off-screen
     bool quit = false;
 };
 
@@ -447,8 +451,17 @@ bool PreviewPane::readTextFile(const QString& filePath, QString& text) {
     return true;
 }
 
+void PreviewPane::releaseBookDocument() {
+    if(richTextView_->document()->property("pcmanfm-ebook").toBool()) {
+        // A fresh document rather than a cleared one, so the book's settings
+        // don't carry over; the book's is deleted.
+        richTextView_->setDocument(new QTextDocument(richTextView_));
+    }
+}
+
 void PreviewPane::clearTextViews() {
     textView_->clear();
+    releaseBookDocument();
     richTextView_->clear();
     richTextView_->viewport()->setToolTip(QString());
 }
@@ -528,6 +541,7 @@ void PreviewPane::showBook(const QString& filePath, EbookFormat format) {
         bookShared_->coverBox = (QSizeF(width, qMax(1, view.height() * 3 / 4)) * dpr).toSize();
         bookShared_->imageWidth = qMax(1, qRound(width * dpr));
         bookShared_->dpr = dpr;
+        bookShared_->font = richTextView_->font();
         bookShared_->hasRequest = true;
     }
     bookShared_->wake.notify_all();
@@ -541,6 +555,48 @@ void PreviewPane::cancelBook() {
     bookShared_->hasRequest = false;
 }
 
+// The HTML shown for a book: a header with the cover, title and author, then the text.
+QString PreviewPane::bookHtml(const EbookPreview& book) {
+    QString css = book.css;
+    css.replace(QLatin1String("</"), QLatin1String("<\\/")); // can't end the <style> element early
+    // Qt indents each nested blockquote by 40 px, and old MOBI books nest them
+    // to indent their tables of contents, which then overflow a narrow pane.
+    // The book's own stylesheet comes after, so it can still override this.
+    QString html = QLatin1String("<html><head><style>blockquote { margin-left: 1em; margin-right: 0; }\n")
+                   + css + QLatin1String("</style></head><body>");
+    if(!book.cover.isNull()) {
+        html += QLatin1String("<p align=\"center\"><img src=\"ebook-res:cover\"></p>");
+    }
+    if(!book.title.isEmpty()) {
+        html += QLatin1String("<h2 align=\"center\">") + book.title.toHtmlEscaped() + QLatin1String("</h2>");
+    }
+    if(!book.author.isEmpty()) {
+        html += QLatin1String("<p align=\"center\"><i>") + book.author.toHtmlEscaped() + QLatin1String("</i></p>");
+    }
+    QString notice;
+    if(book.drm) {
+        notice = tr("This book is DRM-protected, so its text can't be shown.");
+    }
+    else if(book.replica) {
+        notice = tr("This is a Print Replica book, which has no text to show.");
+    }
+    else if(book.bodyHtml.isEmpty()) {
+        notice = tr("This book has no text to show.");
+    }
+    if(!notice.isEmpty()) {
+        html += QLatin1String("<p align=\"center\"><i>") + notice.toHtmlEscaped() + QLatin1String("</i></p>");
+    }
+    else {
+        html += QLatin1String("<hr>") + book.bodyHtml;
+    }
+    if(book.truncated) {
+        html += QLatin1String("<p><i>") + tr("[Preview truncated: the book is too long to show whole]").toHtmlEscaped()
+                + QLatin1String("</i></p>");
+    }
+    html += QLatin1String("</body></html>");
+    return html;
+}
+
 void PreviewPane::bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared> shared) {
     for(;;) {
         QString path;
@@ -548,6 +604,7 @@ void PreviewPane::bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared
         QSize coverBox;
         int imageWidth;
         qreal dpr;
+        QFont font;
         int gen;
         {
             std::unique_lock<std::mutex> lock(shared->mutex);
@@ -560,76 +617,63 @@ void PreviewPane::bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared
             coverBox = shared->coverBox;
             imageWidth = shared->imageWidth;
             dpr = shared->dpr;
+            font = shared->font;
             gen = shared->generation;
             shared->hasRequest = false;
         }
-        auto book = std::make_shared<EbookPreview>();
+        // Owns the document until the UI thread takes it; if the result is
+        // dropped (stale, or the pane is gone), the document goes with it.
+        auto holder = std::make_shared<std::unique_ptr<QTextDocument>>();
         QString error;
-        if(!readEbook(path, format, int(kMaxBookChars), coverBox, imageWidth, dpr, *book, error)) {
-            book.reset();
+        {
+            EbookPreview book;
+            if(readEbook(path, format, int(kMaxBookChars), coverBox, imageWidth, dpr, book, error)) {
+                // Importing the HTML is the slow part (about 0.05 s per MB here), so
+                // it's done here rather than on the UI thread. QTextDocument is
+                // reentrant: one used by a single thread at a time is safe.
+                auto doc = std::make_unique<QTextDocument>();
+                doc->setProperty("pcmanfm-ebook", true);
+                doc->setDefaultFont(font);
+                doc->setBaseUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath() + QLatin1Char('/')));
+                // Added before setHtml(), which looks up image sizes as it reads the HTML.
+                // "ebook-res:" names have a scheme, so the base URL leaves them alone.
+                if(!book.cover.isNull()) {
+                    doc->addResource(QTextDocument::ImageResource, QUrl(QStringLiteral("ebook-res:cover")), book.cover);
+                }
+                for(auto it = book.images.cbegin(); it != book.images.cend(); ++it) {
+                    doc->addResource(QTextDocument::ImageResource, QUrl(it.key()), it.value());
+                }
+                doc->setHtml(bookHtml(book));
+                doc->moveToThread(pane->thread()); // only allowed from the thread it lives in
+                *holder = std::move(doc);
+            }
         }
-        QMetaObject::invokeMethod(pane, [pane, gen, path, book, error] {
-            pane->onBookLoaded(gen, path, book, error);
+        QMetaObject::invokeMethod(pane, [pane, gen, path, holder, error] {
+            pane->onBookLoaded(gen, path, holder, error);
         }, Qt::QueuedConnection);
     }
 }
 
 void PreviewPane::onBookLoaded(int generation, const QString& filePath,
-                               const std::shared_ptr<EbookPreview>& book, const QString& error) {
+                               const std::shared_ptr<std::unique_ptr<QTextDocument>>& doc, const QString& error) {
+    Q_UNUSED(filePath)
     if(generation != bookGeneration_) {
         return; // another file was selected meanwhile
     }
     bookLoadingTimer_->stop();
-    if(!book) {
+    if(!*doc) {
         showMessage(tr("Cannot read book:\n%1").arg(error));
         return;
     }
-
-    QString css = book->css;
-    css.replace(QLatin1String("</"), QLatin1String("<\\/")); // can't end the <style> element early
-    QString html = QLatin1String("<html><head><style>") + css + QLatin1String("</style></head><body>");
-    if(!book->cover.isNull()) {
-        html += QLatin1String("<p align=\"center\"><img src=\"ebook-res:cover\"></p>");
-    }
-    if(!book->title.isEmpty()) {
-        html += QLatin1String("<h2 align=\"center\">") + book->title.toHtmlEscaped() + QLatin1String("</h2>");
-    }
-    if(!book->author.isEmpty()) {
-        html += QLatin1String("<p align=\"center\"><i>") + book->author.toHtmlEscaped() + QLatin1String("</i></p>");
-    }
-    QString notice;
-    if(book->drm) {
-        notice = tr("This book is DRM-protected, so its text can't be shown.");
-    }
-    else if(book->replica) {
-        notice = tr("This is a Print Replica book, which has no text to show.");
-    }
-    else if(book->bodyHtml.isEmpty()) {
-        notice = tr("This book has no text to show.");
-    }
-    if(!notice.isEmpty()) {
-        html += QLatin1String("<p align=\"center\"><i>") + notice.toHtmlEscaped() + QLatin1String("</i></p>");
-    }
-    else {
-        html += QLatin1String("<hr>") + book->bodyHtml;
-    }
-    if(book->truncated) {
-        html += QLatin1String("<p><i>") + tr("[Preview shows only the beginning of the book]").toHtmlEscaped()
-                + QLatin1String("</i></p>");
-    }
-    html += QLatin1String("</body></html>");
-
-    prepareRichTextView(filePath);
-    QTextDocument* doc = richTextView_->document();
-    // Added before setHtml(), which looks up image sizes as it reads the HTML.
-    // "ebook-res:" names have a scheme, so the folder base URL leaves them alone.
-    if(!book->cover.isNull()) {
-        doc->addResource(QTextDocument::ImageResource, QUrl(QStringLiteral("ebook-res:cover")), book->cover);
-    }
-    for(auto it = book->images.cbegin(); it != book->images.cend(); ++it) {
-        doc->addResource(QTextDocument::ImageResource, QUrl(it.key()), it.value());
-    }
-    doc->setHtml(html);
+    clearPdf();
+    clearImage();
+    textView_->clear();
+    // The view lays the document out in steps, so even a long book doesn't
+    // block the UI. It owns the document from here, and deletes it when it's
+    // replaced (see clearTextViews()).
+    QTextDocument* d = doc->release();
+    d->setParent(richTextView_);
+    richTextView_->setDocument(d);
     finishRichTextView();
 }
 
@@ -637,6 +681,7 @@ void PreviewPane::prepareRichTextView(const QString& filePath) {
     clearPdf();
     clearImage();
     textView_->clear();
+    releaseBookDocument();
     const QString dir = QFileInfo(filePath).absolutePath();
     richTextView_->document()->setBaseUrl(QUrl::fromLocalFile(dir + QLatin1Char('/')));
     richTextView_->setSearchPaths({dir});

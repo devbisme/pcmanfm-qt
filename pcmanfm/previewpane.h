@@ -31,6 +31,7 @@ class QLabel;
 class QMovie;
 class QPlainTextEdit;
 class QTextBrowser;
+class QTextDocument;
 class QScrollArea;
 class QTimer;
 class QToolButton;
@@ -58,7 +59,7 @@ struct PdfRenderShared;
 
 // Shows the contents of the highlighted file: plain text for text files,
 // rendered Markdown and HTML (Qt's rich-text subset: no scripts, nothing
-// fetched from the network), the beginning of EPUB/MOBI/AZW e-books with their
+// fetched from the network), EPUB/MOBI/AZW e-books whole, with their
 // cover (EPUB needs libarchive and MOBI/AZW libmobi at build time),
 // PNG/JPEG/GIF/SVG images scaled to fit (animated GIFs play), and rendered pages
 // for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
@@ -90,11 +91,13 @@ private:
     void finishRichTextView();
     bool readTextFile(const QString& filePath, QString& text);
     void clearTextViews();
+    void releaseBookDocument();
     void scrollRichTextToAnchor(const QString& anchor);
     void showBook(const QString& filePath, EbookFormat format);
     void cancelBook();
     void onBookLoaded(int generation, const QString& filePath,
-                      const std::shared_ptr<EbookPreview>& book, const QString& error);
+                      const std::shared_ptr<std::unique_ptr<QTextDocument>>& doc, const QString& error);
+    static QString bookHtml(const EbookPreview& book);
     static void bookLoadLoop(PreviewPane* pane, std::shared_ptr<BookLoadShared> shared);
     void showPdf(const QString& filePath);
     void clearPdf();
