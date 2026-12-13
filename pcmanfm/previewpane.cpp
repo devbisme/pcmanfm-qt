@@ -24,6 +24,7 @@
 #include <QImageReader>
 #include <QLabel>
 #include <QMovie>
+#include <QPainter>
 #include <QMouseEvent>
 #include <QSet>
 #include <QThread>
@@ -579,6 +580,30 @@ void PreviewPane::clearImage() {
     imageView_->clear();
 }
 
+// The image as a pixmap, over a checkerboard if it has transparency, so
+// transparent parts are visible as such and dark or light shapes show up on
+// any theme. pixmapDpr is the ratio the pixmap will be shown at; it keeps the
+// squares the same on-screen size whatever the image's scale.
+static QPixmap imagePixmap(const QImage& image, qreal pixmapDpr) {
+    if(!image.hasAlphaChannel()) {
+        return QPixmap::fromImage(image);
+    }
+    const int cell = qMax(1, qRound(8 * pixmapDpr)); // 8 logical pixels
+    QPixmap tile(2 * cell, 2 * cell);
+    tile.fill(QColor(0xc8, 0xc8, 0xc8));
+    {
+        QPainter tp(&tile);
+        tp.fillRect(0, 0, cell, cell, QColor(0xa0, 0xa0, 0xa0));
+        tp.fillRect(cell, cell, cell, cell, QColor(0xa0, 0xa0, 0xa0));
+    }
+    QImage out(image.size(), QImage::Format_RGB32);
+    QPainter p(&out);
+    p.fillRect(out.rect(), QBrush(tile));
+    p.drawImage(0, 0, image);
+    p.end();
+    return QPixmap::fromImage(out);
+}
+
 // Scale the image to fit the pane, keeping its aspect ratio. It's never enlarged
 // past its natural size (one image pixel per logical pixel), so icons stay sharp.
 void PreviewPane::fitImage() {
@@ -599,8 +624,8 @@ void PreviewPane::fitImage() {
         }
         const QSize devTarget = (QSizeF(target) * dpr).toSize();
         if(qAbs(image_.width() - devTarget.width()) > 1 || qAbs(image_.height() - devTarget.height()) > 1) {
-            QPixmap pixmap = QPixmap::fromImage(
-                image_.scaled(devTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            QPixmap pixmap = imagePixmap(
+                image_.scaled(devTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation), dpr);
             pixmap.setDevicePixelRatio(dpr);
             imageView_->setPixmap(pixmap);
             return;
@@ -619,11 +644,12 @@ void PreviewPane::fitImage() {
     const QImage scaled = devTarget.width() < image_.width()
         ? image_.scaled(devTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation)
         : image_;
-    QPixmap pixmap = QPixmap::fromImage(scaled);
     // Shown at (at most) the target size: the larger ratio, so rounding in
     // scaled() can't make the image overhang the pane by a pixel.
-    pixmap.setDevicePixelRatio(qMax(qreal(scaled.width()) / target.width(),
-                                    qreal(scaled.height()) / target.height()));
+    const qreal pixmapDpr = qMax(qreal(scaled.width()) / target.width(),
+                                 qreal(scaled.height()) / target.height());
+    QPixmap pixmap = imagePixmap(scaled, pixmapDpr);
+    pixmap.setDevicePixelRatio(pixmapDpr);
     imageView_->setPixmap(pixmap);
 }
 
