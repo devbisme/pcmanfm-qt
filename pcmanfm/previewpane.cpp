@@ -32,6 +32,7 @@
 #include <QPainter>
 #include <QMouseEvent>
 #include <QSet>
+#include <QStringDecoder>
 #include <QThread>
 #include <condition_variable>
 #include <deque>
@@ -53,6 +54,8 @@
 namespace {
 // Only the head of a large text file is shown, to keep selection changes snappy.
 constexpr qint64 kMaxTextBytes = 256 * 1024;
+// HTML is mostly markup (and often inline styles and scripts), so more is read.
+constexpr qint64 kMaxHtmlBytes = 1024 * 1024;
 constexpr int kPageSpacing = 8;
 // Still images larger than this (device pixels, longest side) are decoded at
 // this size instead, which bounds memory use; the pane is never that big anyway.
@@ -213,28 +216,28 @@ PreviewPane::PreviewPane(QWidget* parent) :
     textView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     addWidget(textView_);
 
-    markdownView_ = new QTextBrowser(this);
+    richTextView_ = new QTextBrowser(this);
     // Links are handled below rather than by QTextBrowser, which would try to
     // open them in the view itself.
-    markdownView_->setOpenLinks(false);
-    connect(markdownView_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
+    richTextView_->setOpenLinks(false);
+    connect(richTextView_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
         if(url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) {
             QDesktopServices::openUrl(url); // default browser, as for PDF links
         }
         else if(url.scheme().isEmpty() && url.path().isEmpty() && url.hasFragment()) {
-            scrollMarkdownToAnchor(url.fragment()); // link within the document
+            scrollRichTextToAnchor(url.fragment()); // link within the document
         }
         // Other links (local files, other schemes) are ignored, as in PDFs.
     });
     // Show where a web link goes before it's clicked.
-    connect(markdownView_, qOverload<const QUrl&>(&QTextBrowser::highlighted), this, [this](const QUrl& url) {
+    connect(richTextView_, qOverload<const QUrl&>(&QTextBrowser::highlighted), this, [this](const QUrl& url) {
         const bool web = url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https");
-        markdownView_->viewport()->setToolTip(web ? url.toString() : QString());
+        richTextView_->viewport()->setToolTip(web ? url.toString() : QString());
         if(!web) {
             QToolTip::hideText();
         }
     });
-    addWidget(markdownView_);
+    addWidget(richTextView_);
 
     imageView_ = new QLabel(this);
     imageView_->setAlignment(Qt::AlignCenter);
@@ -363,6 +366,9 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
     else if(mimeName == QLatin1String("text/markdown") || mimeName == QLatin1String("text/x-markdown")) {
         showMarkdown(localPath);
     }
+    else if(mimeName == QLatin1String("text/html") || mimeName == QLatin1String("application/xhtml+xml")) {
+        showHtml(localPath);
+    }
     else if(file->isText()) {
         showText(localPath);
     }
@@ -396,8 +402,8 @@ bool PreviewPane::readTextFile(const QString& filePath, QString& text) {
 
 void PreviewPane::clearTextViews() {
     textView_->clear();
-    markdownView_->clear();
-    markdownView_->viewport()->setToolTip(QString());
+    richTextView_->clear();
+    richTextView_->viewport()->setToolTip(QString());
 }
 
 void PreviewPane::showText(const QString& filePath) {
@@ -407,7 +413,7 @@ void PreviewPane::showText(const QString& filePath) {
     }
     clearPdf();
     clearImage();
-    markdownView_->clear();
+    richTextView_->clear();
     textView_->setPlainText(text);
     textView_->verticalScrollBar()->setValue(0);
     textView_->horizontalScrollBar()->setValue(0);
@@ -422,18 +428,49 @@ void PreviewPane::showMarkdown(const QString& filePath) {
     if(!readTextFile(filePath, text)) {
         return;
     }
+    prepareRichTextView(filePath);
+    richTextView_->document()->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
+    finishRichTextView();
+}
+
+// Rendered by Qt's rich-text engine, which supports a subset of HTML 4 and
+// CSS: no scripts are run and nothing is fetched from the network, so it's
+// safe for untrusted files, but modern pages may look plainer than in a browser.
+void PreviewPane::showHtml(const QString& filePath) {
+    QFile f(filePath);
+    if(!f.open(QIODevice::ReadOnly)) {
+        showMessage(tr("Cannot open file:\n%1").arg(f.errorString()));
+        return;
+    }
+    const QByteArray data = f.read(kMaxHtmlBytes);
+    const bool truncated = !f.atEnd();
+    // Honours a BOM or <meta charset>; otherwise UTF-8.
+    QStringDecoder decoder = QStringDecoder::decoderForHtml(data);
+    QString html = decoder.isValid() ? decoder.decode(data) : QString::fromUtf8(data);
+    if(truncated) {
+        html += QLatin1String("<p><i>") + tr("[Preview truncated]").toHtmlEscaped() + QLatin1String("</i></p>");
+    }
+    prepareRichTextView(filePath);
+    richTextView_->document()->setHtml(html);
+    finishRichTextView();
+}
+
+// Clear the other views and point relative image paths at the file's folder.
+void PreviewPane::prepareRichTextView(const QString& filePath) {
     clearPdf();
     clearImage();
     textView_->clear();
     const QString dir = QFileInfo(filePath).absolutePath();
-    markdownView_->document()->setBaseUrl(QUrl::fromLocalFile(dir + QLatin1Char('/')));
-    markdownView_->setSearchPaths({dir});
-    markdownView_->document()->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
+    richTextView_->document()->setBaseUrl(QUrl::fromLocalFile(dir + QLatin1Char('/')));
+    richTextView_->setSearchPaths({dir});
+}
+
+void PreviewPane::finishRichTextView() {
     // The cursor is left at the end, and the view would scroll there once shown.
-    markdownView_->moveCursor(QTextCursor::Start);
-    markdownView_->verticalScrollBar()->setValue(0);
-    markdownView_->horizontalScrollBar()->setValue(0);
-    setCurrentWidget(markdownView_);
+    richTextView_->moveCursor(QTextCursor::Start);
+    richTextView_->verticalScrollBar()->setValue(0);
+    richTextView_->horizontalScrollBar()->setValue(0);
+    setCurrentWidget(richTextView_);
 }
 
 // GitHub-style heading IDs, which Markdown links like [x](#some-heading) refer
@@ -453,8 +490,18 @@ static QString headingSlug(const QString& text) {
     return slug;
 }
 
-void PreviewPane::scrollMarkdownToAnchor(const QString& anchor) {
-    QTextDocument* doc = markdownView_->document();
+void PreviewPane::scrollRichTextToAnchor(const QString& anchor) {
+    QTextDocument* doc = richTextView_->document();
+    // An explicit anchor: <a name="..."> or an id in HTML. Checked first, as
+    // scrollToAnchor() jumps to the top when there's no such anchor.
+    for(QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+        for(auto it = block.begin(); !it.atEnd(); ++it) {
+            if(it.fragment().charFormat().anchorNames().contains(anchor)) {
+                richTextView_->scrollToAnchor(anchor);
+                return;
+            }
+        }
+    }
     const QString wanted = QUrl::fromPercentEncoding(anchor.toUtf8()).toLower();
     QHash<QString, int> seen;
     for(QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
@@ -469,12 +516,12 @@ void PreviewPane::scrollMarkdownToAnchor(const QString& anchor) {
         }
         if(slug == wanted) {
             const qreal top = doc->documentLayout()->blockBoundingRect(block).top();
-            markdownView_->verticalScrollBar()->setValue(qRound(top));
+            richTextView_->verticalScrollBar()->setValue(qRound(top));
             return;
         }
     }
-    // No such heading: stay put. (HTML anchors such as <a name="x"> aren't
-    // supported: Qt's Markdown import drops them.)
+    // No such heading: stay put. (In Markdown, HTML anchors such as
+    // <a name="x"> don't work: Qt's Markdown import drops them.)
 }
 
 void PreviewPane::showPdf(const QString& filePath) {

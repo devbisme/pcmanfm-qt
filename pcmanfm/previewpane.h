@@ -54,7 +54,8 @@ struct PdfRenderShared;
 #endif
 
 // Shows the contents of the highlighted file: plain text for text files,
-// rendered Markdown for Markdown files,
+// rendered Markdown and HTML (Qt's rich-text subset: no scripts, nothing
+// fetched from the network),
 // PNG/JPEG/GIF/SVG images scaled to fit (animated GIFs play), and rendered pages
 // for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
 class PreviewPane : public QStackedWidget {
@@ -80,9 +81,12 @@ private:
     void showMessage(const QString& msg);
     void showText(const QString& filePath);
     void showMarkdown(const QString& filePath);
+    void showHtml(const QString& filePath);
+    void prepareRichTextView(const QString& filePath);
+    void finishRichTextView();
     bool readTextFile(const QString& filePath, QString& text);
     void clearTextViews();
-    void scrollMarkdownToAnchor(const QString& anchor);
+    void scrollRichTextToAnchor(const QString& anchor);
     void showPdf(const QString& filePath);
     void clearPdf();
     void showImage(const QString& filePath);
@@ -116,7 +120,7 @@ private:
 
     QLabel* messageLabel_;
     QPlainTextEdit* textView_;
-    QTextBrowser* markdownView_;
+    QTextBrowser* richTextView_;
     QLabel* imageView_;
     QImage image_;          // still image, or the current frame of movie_
     QMovie* movie_;         // animated GIF being played; nullptr otherwise
