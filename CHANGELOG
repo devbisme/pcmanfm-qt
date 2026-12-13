@@ -2,6 +2,7 @@ pcmanfm-qt-2.6.0a1 / 2026-12-12
 ================================
  * Preview of Markdown files, rendered (GitHub dialect: tables, task lists, strikethrough), with images loaded from the file's folder, web links opening in the default browser, and links to headings jumping to them.
  * Preview of HTML files, rendered with Qt's rich-text engine (a subset of HTML 4 and CSS; no scripts are run and nothing is fetched from the network), with images loaded from the file's folder, web links opening in the default browser, and in-page links.
+ * Preview of EPUB, MOBI and AZW e-books with libarchive and libmobi (optional build dependencies): the cover, title and author, then the beginning of the text with its images and styles; links between chapters jump within the preview and web links open in the default browser. DRM-protected and Print Replica books show only the cover and metadata.
 
 pcmanfm-qt-2.6.0a0 / 2026-12-12
 ================================
