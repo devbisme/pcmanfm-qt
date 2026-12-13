@@ -32,6 +32,9 @@
     </property>
     <item>
      <widget class="QSplitter" name="splitter">
+      <property name="handleWidth">
+       <number>8</number>
+      </property>
       <property name="orientation">
        <enum>Qt::Horizontal</enum>
       </property>
@@ -44,6 +47,9 @@
        </property>
       </widget>
       <widget class="QSplitter" name="viewSplitter">
+       <property name="handleWidth">
+        <number>8</number>
+       </property>
        <property name="orientation">
         <enum>Qt::Horizontal</enum>
        </property>
