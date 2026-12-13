@@ -1,3 +1,7 @@
+pcmanfm-qt-2.6.0a1 / 2026-12-12
+================================
+ * Preview of Markdown files, rendered (GitHub dialect: tables, task lists, strikethrough), with images loaded from the file's folder, web links opening in the default browser, and links to headings jumping to them.
+
 pcmanfm-qt-2.6.0a0 / 2026-12-12
 ================================
  * Added an optional preview pane (View → Preview Pane, Shift+F9; hidden by default) for the highlighted file.
