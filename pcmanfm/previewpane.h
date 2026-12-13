@@ -53,7 +53,7 @@ struct PdfRenderShared;
 #endif
 
 // Shows the contents of the highlighted file: plain text for text files,
-// PNG/JPEG/GIF images scaled to fit (animated GIFs play), and rendered pages
+// PNG/JPEG/GIF/SVG images scaled to fit (animated GIFs play), and rendered pages
 // for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
 class PreviewPane : public QStackedWidget {
     Q_OBJECT
@@ -81,8 +81,9 @@ private:
     void clearPdf();
     void showImage(const QString& filePath);
     void clearImage();
+    void requestImage(const QString& filePath, const QSize& vectorBox);
     void onImageLoaded(int generation, const QString& filePath, const QImage& image,
-                       bool animated, const QString& error);
+                       bool animated, bool vector, const QString& error);
     static void imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShared> shared);
     void fitImage();
     void relayoutForSize();
@@ -119,6 +120,9 @@ private:
     std::thread imageThread_;
     int imageGeneration_;   // tags the latest request; see ImageLoadShared
     QTimer* imageLoadingTimer_; // shows "Loading…" if decoding takes a while
+    QString imagePath_;     // the image file shown or being loaded
+    bool imageIsVector_;    // SVG: re-rendered for each new pane size instead of scaled
+    QSize vectorBox_;       // device-pixel box the SVG was last requested to fit
     QScrollArea* pdfScroll_;
     QWidget* pdfPages_;
     QVBoxLayout* pdfLayout_;

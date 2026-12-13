@@ -69,6 +69,7 @@ struct ImageLoadShared {
     int generation = 0;     // bumped by every request and by clearing the image
     bool hasRequest = false; // path is waiting to be decoded
     QString path;
+    QSize vectorBox;        // SVGs are rendered to fit this box (device pixels)
     bool quit = false;
 };
 
@@ -177,6 +178,7 @@ PreviewPane::PreviewPane(QWidget* parent) :
     movie_(nullptr),
     imageShared_(std::make_shared<ImageLoadShared>()),
     imageGeneration_(0),
+    imageIsVector_(false),
     splitterHandle_(nullptr),
     splitterDragging_(false),
 #ifdef HAVE_POPPLER
@@ -325,7 +327,8 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
         showPdf(localPath);
     }
     else if(mimeName == QLatin1String("image/png") || mimeName == QLatin1String("image/jpeg")
-            || mimeName == QLatin1String("image/gif")) {
+            || mimeName == QLatin1String("image/gif") || mimeName == QLatin1String("image/svg+xml")
+            || mimeName == QLatin1String("image/svg+xml-compressed")) {
         showImage(localPath);
     }
     else if(file->isText()) {
@@ -437,24 +440,36 @@ void PreviewPane::clearPdf() {
 void PreviewPane::showImage(const QString& filePath) {
     clearPdf();
     clearImage();
-    {
-        std::lock_guard<std::mutex> lock(imageShared_->mutex);
-        imageGeneration_ = ++imageShared_->generation;
-        imageShared_->path = filePath;
-        imageShared_->hasRequest = true;
-    }
-    imageShared_->wake.notify_all();
     // Show the (empty) image view right away rather than leave the previous
     // file's preview up while this one loads.
     textView_->clear();
     setCurrentWidget(imageView_);
+    const qreal dpr = imageView_->devicePixelRatioF();
+    vectorBox_ = (QSizeF(imageView_->size()) * dpr).toSize()
+                     .boundedTo(QSize(kMaxImageSide, kMaxImageSide)).expandedTo(QSize(1, 1));
+    requestImage(filePath, vectorBox_);
     imageLoadingTimer_->start();
+}
+
+// Queue filePath for the image thread, replacing any request not yet started.
+// vectorBox is only used if it turns out to be an SVG.
+void PreviewPane::requestImage(const QString& filePath, const QSize& vectorBox) {
+    imagePath_ = filePath;
+    {
+        std::lock_guard<std::mutex> lock(imageShared_->mutex);
+        imageGeneration_ = ++imageShared_->generation;
+        imageShared_->path = filePath;
+        imageShared_->vectorBox = vectorBox;
+        imageShared_->hasRequest = true;
+    }
+    imageShared_->wake.notify_all();
 }
 
 // Runs on imageThread_: decodes the requested images, one at a time.
 void PreviewPane::imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShared> shared) {
     for(;;) {
         QString path;
+        QSize vectorBox;
         int gen;
         {
             std::unique_lock<std::mutex> lock(shared->mutex);
@@ -463,6 +478,7 @@ void PreviewPane::imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShar
                 return;
             }
             path = shared->path;
+            vectorBox = shared->vectorBox;
             gen = shared->generation;
             shared->hasRequest = false;
         }
@@ -470,8 +486,17 @@ void PreviewPane::imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShar
         QImageReader reader(path);
         reader.setAutoTransform(true); // honour the EXIF orientation of photos
         // The type is detected from the contents, so a misnamed file still works.
-        const bool animated = reader.supportsAnimation() && reader.imageCount() > 1;
-        if(animated) {
+        const bool vector = reader.format().startsWith("svg"); // svg or svgz
+        const bool animated = !vector && reader.supportsAnimation() && reader.imageCount() > 1;
+        if(vector) {
+            // Rendered straight at the size it's shown at, enlarged or shrunk to
+            // fit, so it's sharp at any size. (No intrinsic size: fill the box.)
+            const QSize natural = reader.size();
+            reader.setScaledSize(natural.isValid()
+                                     ? natural.scaled(vectorBox, Qt::KeepAspectRatio).expandedTo(QSize(1, 1))
+                                     : vectorBox);
+        }
+        else if(animated) {
             // Played by a QMovie on the UI thread; the first frame read below is
             // the fallback if that fails. (Re-open: imageCount() may have read ahead.)
             reader.setFileName(path);
@@ -500,14 +525,14 @@ void PreviewPane::imageLoadLoop(PreviewPane* pane, std::shared_ptr<ImageLoadShar
         }
         // Queued to the UI thread; dropped by Qt if the pane is gone by then
         // (it can't be, while this thread runs: the destructor joins it first).
-        QMetaObject::invokeMethod(pane, [pane, gen, path, image, animated, error] {
-            pane->onImageLoaded(gen, path, image, animated, error);
+        QMetaObject::invokeMethod(pane, [pane, gen, path, image, animated, vector, error] {
+            pane->onImageLoaded(gen, path, image, animated, vector, error);
         }, Qt::QueuedConnection);
     }
 }
 
 void PreviewPane::onImageLoaded(int generation, const QString& filePath, const QImage& image,
-                                bool animated, const QString& error) {
+                                bool animated, bool vector, const QString& error) {
     if(generation != imageGeneration_ || currentWidget() != imageView_) {
         return; // another file was selected meanwhile
     }
@@ -531,6 +556,7 @@ void PreviewPane::onImageLoaded(int generation, const QString& filePath, const Q
         return;
     }
     image_ = image;
+    imageIsVector_ = vector;
     fitImage();
 }
 
@@ -542,6 +568,8 @@ void PreviewPane::clearImage() {
         imageGeneration_ = ++imageShared_->generation;
         imageShared_->hasRequest = false;
     }
+    imagePath_.clear();
+    imageIsVector_ = false;
     if(movie_) {
         movie_->stop();
         delete movie_;
@@ -558,9 +586,31 @@ void PreviewPane::fitImage() {
         return;
     }
     const qreal dpr = imageView_->devicePixelRatioF();
-    QSize target = image_.size();
-    if(target.width() > imageView_->width() || target.height() > imageView_->height()) {
-        target = target.scaled(imageView_->size(), Qt::KeepAspectRatio);
+    QSize target;
+    if(imageIsVector_) {
+        // An SVG fills the pane. If it was rendered for a different size, show
+        // the old rendering stretched for now and have it re-rendered to fit.
+        target = image_.size().scaled(imageView_->size(), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+        const QSize box = (QSizeF(imageView_->size()) * dpr).toSize()
+                              .boundedTo(QSize(kMaxImageSide, kMaxImageSide)).expandedTo(QSize(1, 1));
+        if(box != vectorBox_) {
+            vectorBox_ = box;
+            requestImage(imagePath_, box);
+        }
+        const QSize devTarget = (QSizeF(target) * dpr).toSize();
+        if(qAbs(image_.width() - devTarget.width()) > 1 || qAbs(image_.height() - devTarget.height()) > 1) {
+            QPixmap pixmap = QPixmap::fromImage(
+                image_.scaled(devTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            pixmap.setDevicePixelRatio(dpr);
+            imageView_->setPixmap(pixmap);
+            return;
+        }
+    }
+    else {
+        target = image_.size();
+        if(target.width() > imageView_->width() || target.height() > imageView_->height()) {
+            target = target.scaled(imageView_->size(), Qt::KeepAspectRatio);
+        }
     }
     target = target.expandedTo(QSize(1, 1));
     // Scale down to device resolution, so the image is sharp on scaled (HiDPI)
