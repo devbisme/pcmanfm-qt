@@ -17,6 +17,7 @@
 #ifndef FM_PREVIEWPANE_H
 #define FM_PREVIEWPANE_H
 
+#include <QImage>
 #include <QStackedWidget>
 #include <QString>
 #include <QRectF>
@@ -26,8 +27,8 @@
 #include <thread>
 #include <vector>
 
-class QImage;
 class QLabel;
+class QMovie;
 class QPlainTextEdit;
 class QScrollArea;
 class QTimer;
@@ -50,8 +51,9 @@ namespace PCManFM {
 struct PdfRenderShared;
 #endif
 
-// Shows the contents of the highlighted file: plain text for text files and
-// rendered pages for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
+// Shows the contents of the highlighted file: plain text for text files,
+// PNG/JPEG/GIF images scaled to fit (animated GIFs play), and rendered pages
+// for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
 class PreviewPane : public QStackedWidget {
     Q_OBJECT
 
@@ -76,6 +78,10 @@ private:
     void showText(const QString& filePath);
     void showPdf(const QString& filePath);
     void clearPdf();
+    void showImage(const QString& filePath);
+    void clearImage();
+    void fitImage();
+    void relayoutForSize();
     void layoutPdfPages();
     void renderVisiblePdfPages();
     void onPdfPageRendered(int generation, int pageIndex, const QImage& image);
@@ -99,10 +105,13 @@ private:
 
     QLabel* messageLabel_;
     QPlainTextEdit* textView_;
+    QLabel* imageView_;
+    QImage image_;          // still image, or the current frame of movie_
+    QMovie* movie_;         // animated GIF being played; nullptr otherwise
     QScrollArea* pdfScroll_;
     QWidget* pdfPages_;
     QVBoxLayout* pdfLayout_;
-    QTimer* resizeTimer_;   // debounces PDF re-layout while the pane is resized
+    QTimer* resizeTimer_;   // debounces PDF re-layout / image re-fit while the pane is resized
     QWidget* splitterHandle_;  // see setSplitterHandle(); owned by the splitter
     bool splitterDragging_;    // true while splitterHandle_ is held down
     QTimer* renderTimer_;   // coalesces scroll events into one render pass

@@ -21,7 +21,9 @@
 #include <QFontDatabase>
 #include <QKeyEvent>
 #include <QImage>
+#include <QImageReader>
 #include <QLabel>
+#include <QMovie>
 #include <QMouseEvent>
 #include <QSet>
 #include <QThread>
@@ -46,6 +48,9 @@ namespace {
 // Only the head of a large text file is shown, to keep selection changes snappy.
 constexpr qint64 kMaxTextBytes = 256 * 1024;
 constexpr int kPageSpacing = 8;
+// Still images larger than this (device pixels, longest side) are decoded at
+// this size instead, which bounds memory use; the pane is never that big anyway.
+constexpr int kMaxImageSide = 4096;
 // Pages within this many viewport heights of the visible area are rendered ahead
 // of time (so scrolling looks smooth); pages farther than kDropDistance away have
 // their pixmaps dropped to bound memory use.
@@ -159,6 +164,7 @@ void PreviewPane::pdfRenderLoop(PreviewPane* pane, std::shared_ptr<PdfRenderShar
 
 PreviewPane::PreviewPane(QWidget* parent) :
     QStackedWidget(parent),
+    movie_(nullptr),
     splitterHandle_(nullptr),
     splitterDragging_(false),
 #ifdef HAVE_POPPLER
@@ -185,6 +191,11 @@ PreviewPane::PreviewPane(QWidget* parent) :
     textView_->setLineWrapMode(QPlainTextEdit::NoWrap);
     textView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     addWidget(textView_);
+
+    imageView_ = new QLabel(this);
+    imageView_->setAlignment(Qt::AlignCenter);
+    imageView_->setMinimumSize(1, 1); // don't let the pixmap dictate the pane's size
+    addWidget(imageView_);
 
     pdfScroll_ = new QScrollArea(this);
     pdfScroll_->setWidgetResizable(true);
@@ -223,7 +234,7 @@ PreviewPane::PreviewPane(QWidget* parent) :
     resizeTimer_ = new QTimer(this);
     resizeTimer_->setSingleShot(true);
     resizeTimer_->setInterval(150);
-    connect(resizeTimer_, &QTimer::timeout, this, &PreviewPane::relayoutPdfForWidth);
+    connect(resizeTimer_, &QTimer::timeout, this, &PreviewPane::relayoutForSize);
 
     // Zero interval: runs after pending layout/scroll events, once per event-loop pass.
     renderTimer_ = new QTimer(this);
@@ -287,6 +298,10 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
     if(mimeName == QLatin1String("application/pdf")) {
         showPdf(localPath);
     }
+    else if(mimeName == QLatin1String("image/png") || mimeName == QLatin1String("image/jpeg")
+            || mimeName == QLatin1String("image/gif")) {
+        showImage(localPath);
+    }
     else if(file->isText()) {
         showText(localPath);
     }
@@ -299,6 +314,7 @@ void PreviewPane::showMessage(const QString& msg) {
     messageLabel_->setText(msg);
     textView_->clear();
     clearPdf();
+    clearImage();
     setCurrentWidget(messageLabel_);
 }
 
@@ -314,6 +330,7 @@ void PreviewPane::showText(const QString& filePath) {
         text += QLatin1Char('\n') + tr("[Preview truncated]");
     }
     clearPdf();
+    clearImage();
     textView_->setPlainText(text);
     textView_->verticalScrollBar()->setValue(0);
     textView_->horizontalScrollBar()->setValue(0);
@@ -323,6 +340,7 @@ void PreviewPane::showText(const QString& filePath) {
 void PreviewPane::showPdf(const QString& filePath) {
 #ifdef HAVE_POPPLER
     clearPdf();
+    clearImage();
     pdfDoc_ = Poppler::Document::load(filePath);
     if(!pdfDoc_ || pdfDoc_->isLocked()) {
         showMessage(pdfDoc_ ? tr("PDF is password protected") : tr("Cannot read PDF file"));
@@ -388,6 +406,93 @@ void PreviewPane::clearPdf() {
         renderShared_->wake.notify_all(); // idle threads release their copies
     }
 #endif
+}
+
+void PreviewPane::showImage(const QString& filePath) {
+    clearPdf();
+    clearImage();
+    QImageReader reader(filePath);
+    reader.setAutoTransform(true); // honour the EXIF orientation of photos
+    // The type is detected from the contents, so a misnamed file still works.
+    if(reader.supportsAnimation() && reader.imageCount() > 1) {
+        movie_ = new QMovie(filePath, QByteArray(), this);
+        if(movie_->isValid()) {
+            connect(movie_, &QMovie::frameChanged, this, [this] {
+                image_ = movie_->currentImage();
+                fitImage();
+            });
+            textView_->clear();
+            setCurrentWidget(imageView_);
+            movie_->start();
+            return;
+        }
+        clearImage(); // fall back to the first frame as a still image
+    }
+    const QSize fullSize = reader.size();
+    if(fullSize.isValid() && qMax(fullSize.width(), fullSize.height()) > kMaxImageSide) {
+        // Decoding at the reduced size is much faster for JPEGs (libjpeg scales
+        // while decoding), and keeps memory bounded for every format.
+        // Note: size() is before the EXIF rotation, as setScaledSize() expects.
+        reader.setScaledSize(fullSize.scaled(kMaxImageSide, kMaxImageSide, Qt::KeepAspectRatio));
+    }
+    // TODO: decoding runs on the UI thread; a very large PNG (tens of megapixels,
+    // which libpng can't decode at a reduced size) can take a noticeable moment.
+    image_ = reader.read();
+    if(image_.isNull()) {
+        showMessage(tr("Cannot read image:\n%1").arg(reader.errorString()));
+        return;
+    }
+    textView_->clear();
+    setCurrentWidget(imageView_);
+    fitImage();
+}
+
+void PreviewPane::clearImage() {
+    if(movie_) {
+        movie_->stop();
+        delete movie_;
+        movie_ = nullptr;
+    }
+    image_ = QImage();
+    imageView_->clear();
+}
+
+// Scale the image to fit the pane, keeping its aspect ratio. It's never enlarged
+// past its natural size (one image pixel per logical pixel), so icons stay sharp.
+void PreviewPane::fitImage() {
+    if(image_.isNull() || currentWidget() != imageView_) {
+        return;
+    }
+    const qreal dpr = imageView_->devicePixelRatioF();
+    QSize target = image_.size();
+    if(target.width() > imageView_->width() || target.height() > imageView_->height()) {
+        target = target.scaled(imageView_->size(), Qt::KeepAspectRatio);
+    }
+    target = target.expandedTo(QSize(1, 1));
+    // Scale down to device resolution, so the image is sharp on scaled (HiDPI)
+    // screens; never scale up, which would only blur it and cost memory.
+    const QSize devTarget = (QSizeF(target) * dpr).toSize();
+    const QImage scaled = devTarget.width() < image_.width()
+        ? image_.scaled(devTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+        : image_;
+    QPixmap pixmap = QPixmap::fromImage(scaled);
+    // Shown at (at most) the target size: the larger ratio, so rounding in
+    // scaled() can't make the image overhang the pane by a pixel.
+    pixmap.setDevicePixelRatio(qMax(qreal(scaled.width()) / target.width(),
+                                    qreal(scaled.height()) / target.height()));
+    imageView_->setPixmap(pixmap);
+}
+
+// The pane's size has settled: re-fit whatever is shown to it.
+void PreviewPane::relayoutForSize() {
+    if(currentWidget() == imageView_) {
+        if(!splitterDragging_) {
+            fitImage();
+        }
+    }
+    else {
+        relayoutPdfForWidth();
+    }
 }
 
 void PreviewPane::setSplitterHandle(QWidget* handle) {
@@ -718,7 +823,7 @@ bool PreviewPane::eventFilter(QObject* watched, QEvent* event) {
                 && splitterDragging_) {
             splitterDragging_ = false;
             pdfScroll_->setWidgetResizable(true);
-            relayoutPdfForWidth();  // no-op if the width didn't change
+            relayoutForSize();  // no-op for a PDF if the width didn't change
             renderTimer_->start();  // pages that came into view meanwhile
         }
         return false; // the splitter still handles the drag itself
@@ -787,6 +892,9 @@ void PreviewPane::resizeEvent(QResizeEvent* event) {
     if(currentWidget() == pdfScroll_ && !splitterDragging_) {
         resizeTimer_->start();   // width change: re-layout after resizing settles
         renderTimer_->start();   // height change: more pages may now be visible
+    }
+    else if(currentWidget() == imageView_ && !splitterDragging_) {
+        resizeTimer_->start();   // re-fit the image after resizing settles
     }
 }
 
