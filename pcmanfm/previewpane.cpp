@@ -18,6 +18,11 @@
 
 #include <QDesktopServices>
 #include <QFile>
+#include <QFileInfo>
+#include <QAbstractTextDocumentLayout>
+#include <QTextBlock>
+#include <QTextBrowser>
+#include <QToolTip>
 #include <QFontDatabase>
 #include <QKeyEvent>
 #include <QImage>
@@ -208,6 +213,29 @@ PreviewPane::PreviewPane(QWidget* parent) :
     textView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     addWidget(textView_);
 
+    markdownView_ = new QTextBrowser(this);
+    // Links are handled below rather than by QTextBrowser, which would try to
+    // open them in the view itself.
+    markdownView_->setOpenLinks(false);
+    connect(markdownView_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
+        if(url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) {
+            QDesktopServices::openUrl(url); // default browser, as for PDF links
+        }
+        else if(url.scheme().isEmpty() && url.path().isEmpty() && url.hasFragment()) {
+            scrollMarkdownToAnchor(url.fragment()); // link within the document
+        }
+        // Other links (local files, other schemes) are ignored, as in PDFs.
+    });
+    // Show where a web link goes before it's clicked.
+    connect(markdownView_, qOverload<const QUrl&>(&QTextBrowser::highlighted), this, [this](const QUrl& url) {
+        const bool web = url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https");
+        markdownView_->viewport()->setToolTip(web ? url.toString() : QString());
+        if(!web) {
+            QToolTip::hideText();
+        }
+    });
+    addWidget(markdownView_);
+
     imageView_ = new QLabel(this);
     imageView_->setAlignment(Qt::AlignCenter);
     imageView_->setMinimumSize(1, 1); // don't let the pixmap dictate the pane's size
@@ -332,6 +360,9 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
             || mimeName == QLatin1String("image/svg+xml-compressed")) {
         showImage(localPath);
     }
+    else if(mimeName == QLatin1String("text/markdown") || mimeName == QLatin1String("text/x-markdown")) {
+        showMarkdown(localPath);
+    }
     else if(file->isText()) {
         showText(localPath);
     }
@@ -342,29 +373,108 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
 
 void PreviewPane::showMessage(const QString& msg) {
     messageLabel_->setText(msg);
-    textView_->clear();
+    clearTextViews();
     clearPdf();
     clearImage();
     setCurrentWidget(messageLabel_);
 }
 
-void PreviewPane::showText(const QString& filePath) {
+// Read the start of a text file (up to kMaxTextBytes) as UTF-8. On failure,
+// shows the error in the pane and returns false.
+bool PreviewPane::readTextFile(const QString& filePath, QString& text) {
     QFile f(filePath);
     if(!f.open(QIODevice::ReadOnly)) {
         showMessage(tr("Cannot open file:\n%1").arg(f.errorString()));
-        return;
+        return false;
     }
-    QByteArray data = f.read(kMaxTextBytes);
-    QString text = QString::fromUtf8(data);
+    text = QString::fromUtf8(f.read(kMaxTextBytes));
     if(!f.atEnd()) {
-        text += QLatin1Char('\n') + tr("[Preview truncated]");
+        text += QLatin1String("\n\n") + tr("[Preview truncated]");
+    }
+    return true;
+}
+
+void PreviewPane::clearTextViews() {
+    textView_->clear();
+    markdownView_->clear();
+    markdownView_->viewport()->setToolTip(QString());
+}
+
+void PreviewPane::showText(const QString& filePath) {
+    QString text;
+    if(!readTextFile(filePath, text)) {
+        return;
     }
     clearPdf();
     clearImage();
+    markdownView_->clear();
     textView_->setPlainText(text);
     textView_->verticalScrollBar()->setValue(0);
     textView_->horizontalScrollBar()->setValue(0);
     setCurrentWidget(textView_);
+}
+
+// Rendered with Qt's Markdown support (GitHub dialect: tables, task lists,
+// strikethrough, autolinks). Images referred to by relative paths are loaded
+// from the file's folder; remote images aren't fetched.
+void PreviewPane::showMarkdown(const QString& filePath) {
+    QString text;
+    if(!readTextFile(filePath, text)) {
+        return;
+    }
+    clearPdf();
+    clearImage();
+    textView_->clear();
+    const QString dir = QFileInfo(filePath).absolutePath();
+    markdownView_->document()->setBaseUrl(QUrl::fromLocalFile(dir + QLatin1Char('/')));
+    markdownView_->setSearchPaths({dir});
+    markdownView_->document()->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
+    // The cursor is left at the end, and the view would scroll there once shown.
+    markdownView_->moveCursor(QTextCursor::Start);
+    markdownView_->verticalScrollBar()->setValue(0);
+    markdownView_->horizontalScrollBar()->setValue(0);
+    setCurrentWidget(markdownView_);
+}
+
+// GitHub-style heading IDs, which Markdown links like [x](#some-heading) refer
+// to: lower case, punctuation dropped, spaces turned into hyphens, and "-1",
+// "-2"... added to repeats. Qt's Markdown import doesn't create these anchors,
+// so the matching heading is looked up here.
+static QString headingSlug(const QString& text) {
+    QString slug;
+    for(const QChar c : text.toLower()) {
+        if(c.isLetterOrNumber() || c == QLatin1Char('-') || c == QLatin1Char('_')) {
+            slug += c;
+        }
+        else if(c == QLatin1Char(' ')) {
+            slug += QLatin1Char('-');
+        }
+    }
+    return slug;
+}
+
+void PreviewPane::scrollMarkdownToAnchor(const QString& anchor) {
+    QTextDocument* doc = markdownView_->document();
+    const QString wanted = QUrl::fromPercentEncoding(anchor.toUtf8()).toLower();
+    QHash<QString, int> seen;
+    for(QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+        if(block.blockFormat().headingLevel() == 0) {
+            continue;
+        }
+        QString slug = headingSlug(block.text());
+        const int n = seen.value(slug, 0);
+        seen[slug] = n + 1;
+        if(n > 0) {
+            slug += QLatin1Char('-') + QString::number(n);
+        }
+        if(slug == wanted) {
+            const qreal top = doc->documentLayout()->blockBoundingRect(block).top();
+            markdownView_->verticalScrollBar()->setValue(qRound(top));
+            return;
+        }
+    }
+    // No such heading: stay put. (HTML anchors such as <a name="x"> aren't
+    // supported: Qt's Markdown import drops them.)
 }
 
 void PreviewPane::showPdf(const QString& filePath) {
@@ -402,7 +512,7 @@ void PreviewPane::showPdf(const QString& filePath) {
     }
     pdfLayout_->addStretch();
 
-    textView_->clear();
+    clearTextViews();
     setCurrentWidget(pdfScroll_);
     layoutPdfPages();
     pdfScroll_->verticalScrollBar()->setValue(0);
@@ -443,7 +553,7 @@ void PreviewPane::showImage(const QString& filePath) {
     clearImage();
     // Show the (empty) image view right away rather than leave the previous
     // file's preview up while this one loads.
-    textView_->clear();
+    clearTextViews();
     setCurrentWidget(imageView_);
     const qreal dpr = imageView_->devicePixelRatioF();
     vectorBox_ = (QSizeF(imageView_->size()) * dpr).toSize()
