@@ -4,6 +4,7 @@ pcmanfm-qt-2.6.0a1 / 2026-12-12
  * Preview of HTML files, rendered with Qt's rich-text engine (a subset of HTML 4 and CSS; no scripts are run and nothing is fetched from the network), with images loaded from the file's folder, web links opening in the default browser, and in-page links.
  * Preview of EPUB, MOBI and AZW e-books with libarchive and libmobi (optional build dependencies): the cover, title and author, then the whole text with its images and styles (laid out in steps, so long books don't freeze the window); links between chapters jump within the preview and web links open in the default browser. DRM-protected and Print Replica books show only the cover and metadata.
  * Customizable preview fonts (Preferences > Display > Preview pane fonts): one for Markdown, HTML and e-books, one for text files; both follow the system fonts until changed.
+ * Showing the preview pane widens the window to make room for it, and hiding it narrows the window again, so the file list keeps its width (a maximized window keeps its size instead).
 
 pcmanfm-qt-2.6.0a0 / 2026-12-12
 ================================
