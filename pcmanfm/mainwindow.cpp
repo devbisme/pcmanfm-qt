@@ -28,6 +28,7 @@
 #include <QVBoxLayout>
 #include <QMessageBox>
 #include <QSplitter>
+#include <QScreen>
 #include <QToolButton>
 #include <QShortcut>
 #include <QKeySequence>
@@ -303,6 +304,9 @@ MainWindow::MainWindow(Fm::FilePath path):
     // setup the splitter
     ui.splitter->setStretchFactor(1, 1); // only the folder views can be stretched
     ui.splitter->setStretchFactor(2, 0);
+    // A folder view squeezed to nothing would stay collapsed and look empty.
+    ui.splitter->setCollapsible(1, false);
+    ui.splitter->installEventFilter(this);
     QList<int> sizes;
     sizes.append(settings.splitterPos());
     sizes.append(300);
@@ -500,6 +504,10 @@ MainWindow::~MainWindow() = default;
 // Activate a view frame appropriately and give a special style to the inactive one(s).
 // NOTE: This function is called only with the split mode.
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if(watched == ui.splitter && event->type() == QEvent::Resize && layOutPreviewOnResize_) {
+        // After the splitter has handled the resize itself.
+        QTimer::singleShot(0, this, &MainWindow::layOutPreviewPane);
+    }
     if(qobject_cast<QWidget*>(watched)) {
         if(event->type() == QEvent::FocusIn
            // the event has happened inside the splitter
@@ -1911,8 +1919,53 @@ void MainWindow::on_actionSidePane_triggered(bool checked) {
 
 void MainWindow::on_actionPreviewPane_triggered(bool checked) {
     Application* app = static_cast<Application*>(qApp);
-    app->settings().showPreviewPane(checked);
-    previewPane_->setVisible(checked);
+    Settings& settings = app->settings();
+    settings.showPreviewPane(checked);
+    if(checked == previewPane_->isVisible()) {
+        return;
+    }
+    // The window grows to make room for the pane and shrinks back when it's
+    // closed, so the folder views keep their width. A maximized or full-screen
+    // window can't change size, so there the pane takes room from the views.
+    const bool resizable = !isMaximized() && !isFullScreen();
+    const int handle = ui.splitter->handleWidth();
+    if(checked) {
+        const int paneWidth = settings.previewPaneWidth();
+        const QList<int> sizes = ui.splitter->sizes(); // side pane, folder views, preview (0: hidden)
+        // The folder views keep their width if the window can grow by the pane's.
+        previewViewsWidth_ = sizes.size() == 3 ? sizes[1] : 0;
+        if(!resizable) {
+            previewViewsWidth_ -= paneWidth + handle;
+        }
+        previewPane_->setVisible(true);
+        layOutPreviewPane();
+        if(resizable) {
+            const int oldWidth = width();
+            int newWidth = oldWidth + paneWidth + handle;
+            if(QScreen* scr = screen()) { // no wider than the screen, frame included
+                const int frame = frameGeometry().width() - width();
+                newWidth = qMin(newWidth, scr->availableGeometry().width() - frame);
+            }
+            if(newWidth > oldWidth) {
+                // The window may take its new size later (on Wayland the compositor
+                // confirms it), so the panes are laid out again when the splitter
+                // is resized, for a short while.
+                layOutPreviewOnResize_ = true;
+                QTimer::singleShot(1000, this, [this] { layOutPreviewOnResize_ = false; });
+                resize(newWidth, height());
+            }
+        }
+    }
+    else {
+        const int paneWidth = previewPane_->width();
+        settings.setPreviewPaneWidth(paneWidth);
+        previewPane_->setVisible(false);
+        if(resizable) {
+            // Shrink by the pane's current width, so the folder views keep the
+            // width they have now, even if the pane's handle was moved.
+            resize(qMax(minimumSizeHint().width(), width() - paneWidth - handle), height());
+        }
+    }
     updatePreviewPane();
 }
 
@@ -1940,6 +1993,22 @@ void MainWindow::updatePreviewPane() {
         }
     }
     previewPane_->setFile(file);
+}
+
+// Gives the folder views previewViewsWidth_ if there's room, and the preview the
+// rest, but at most half the width beside the side pane when that's short, so
+// neither ends up with nothing.
+void MainWindow::layOutPreviewPane() {
+    QList<int> sizes = ui.splitter->sizes();
+    if(sizes.size() != 3 || !previewPane_->isVisible()) {
+        return;
+    }
+    const int room = sizes[1] + sizes[2]; // folder views + preview, handles excluded
+    const int wanted = static_cast<Application*>(qApp)->settings().previewPaneWidth();
+    const int pane = qMax(room - qMax(previewViewsWidth_, 0), qMin(wanted, room / 2));
+    sizes[1] = room - pane;
+    sizes[2] = pane;
+    ui.splitter->setSizes(sizes);
 }
 
 void MainWindow::onSplitterMoved(int pos, int index) {

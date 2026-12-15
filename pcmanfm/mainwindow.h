@@ -215,6 +215,7 @@ protected Q_SLOTS:
     void on_actionSidePane_triggered(bool check);
     void on_actionPreviewPane_triggered(bool check);
     void onSplitterMoved(int pos, int index);
+    void layOutPreviewPane();
     void onResetFocus();
 
     void onBackForwardContextMenu(QPoint pos);
@@ -276,6 +277,8 @@ private:
     Fm::PathEdit* pathEntry_;
     Fm::PathBar* pathBar_;
     PreviewPane* previewPane_;
+    int previewViewsWidth_ = 0; // folder views' width to keep when the preview pane opens
+    bool layOutPreviewOnResize_ = false; // the window is growing for the preview pane
     QLabel* fsInfoLabel_;
     QLabel* searchingLabel_;
     QProgressBar* searchBusyIndicator_;
