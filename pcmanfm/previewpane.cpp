@@ -401,7 +401,12 @@ void PreviewPane::setFile(const std::shared_ptr<const Fm::FileInfo>& file) {
     }
     else if(mimeName == QLatin1String("image/png") || mimeName == QLatin1String("image/jpeg")
             || mimeName == QLatin1String("image/gif") || mimeName == QLatin1String("image/svg+xml")
-            || mimeName == QLatin1String("image/svg+xml-compressed")) {
+            || mimeName == QLatin1String("image/svg+xml-compressed")
+            || mimeName == QLatin1String("image/bmp") || mimeName == QLatin1String("image/x-bmp")
+            || mimeName == QLatin1String("image/x-ms-bmp")
+            // TIFF and WebP are read by plugins from Qt's optional imageformats module;
+            // without it, the pane shows the reader's "unsupported format" error.
+            || mimeName == QLatin1String("image/tiff") || mimeName == QLatin1String("image/webp")) {
         showImage(localPath);
     }
     else if(mimeName == QLatin1String("application/epub+zip")) {

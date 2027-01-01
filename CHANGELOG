@@ -5,6 +5,7 @@ pcmanfm-qt-2.6.0a1 / 2026-12-12
  * Preview of EPUB, MOBI and AZW e-books with libarchive and libmobi (optional build dependencies): the cover, title and author, then the whole text with its images and styles (laid out in steps, so long books don't freeze the window); links between chapters jump within the preview and web links open in the default browser. DRM-protected and Print Replica books show only the cover and metadata.
  * Customizable preview fonts (Preferences > Display > Preview pane fonts): one for Markdown, HTML and e-books, one for text files; both follow the system fonts until changed.
  * Showing the preview pane widens the window to make room for it, and hiding it narrows the window again, so the file list keeps its width (a maximized window keeps its size instead).
+ * Preview of BMP, TIFF (first page) and WebP (animated too) images; TIFF and WebP need Qt's imageformats plugins at run time.
 
 pcmanfm-qt-2.6.0a0 / 2026-12-12
 ================================

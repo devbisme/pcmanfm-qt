@@ -61,8 +61,9 @@ struct PdfRenderShared;
 // rendered Markdown and HTML (Qt's rich-text subset: no scripts, nothing
 // fetched from the network), EPUB/MOBI/AZW e-books whole, with their
 // cover (EPUB needs libarchive and MOBI/AZW libmobi at build time),
-// PNG/JPEG/GIF/SVG images scaled to fit (animated GIFs play), and rendered pages
-// for PDFs (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
+// PNG/JPEG/GIF/SVG/BMP/TIFF/WebP images scaled to fit (animated GIFs and WebPs
+// play; only the first page of a TIFF is shown), and rendered pages for PDFs
+// (PDF needs poppler-qt6 at build time; see HAVE_POPPLER).
 class PreviewPane : public QStackedWidget {
     Q_OBJECT
 
@@ -139,7 +140,7 @@ private:
     QTextBrowser* richTextView_;
     QLabel* imageView_;
     QImage image_;          // still image, or the current frame of movie_
-    QMovie* movie_;         // animated GIF being played; nullptr otherwise
+    QMovie* movie_;         // animated GIF or WebP being played; nullptr otherwise
     // Images are decoded on a background thread so big ones don't block the UI.
     // It takes one request at a time; a newer request replaces one not yet
     // started, and results for anything but the latest request are dropped.
